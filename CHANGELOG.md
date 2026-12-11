@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v1.5.5 (2026-12-11)
+
+### Performance Improvements
+
+- Improve performance for Arrow-backed numeric types
+  ([`e9b4cf8`](https://github.com/RodolfoFigueroa/cfc-dagster-utils/commit/e9b4cf8d87a4369698f25be2bae20a79ce36eded))
+
+
 ## v1.5.4 (2026-12-11)
 
 ### Performance Improvements
