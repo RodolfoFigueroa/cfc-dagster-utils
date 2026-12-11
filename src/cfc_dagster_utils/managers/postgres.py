@@ -87,8 +87,9 @@ class PostgresIOManager(dg.ConfigurableIOManager):
             geometry_column = geometry_name
 
         columns = frame_columns(obj)
-        arrow_strings = all(
-            isinstance(dtype, pd.StringDtype) and dtype.storage == "pyarrow"
+        use_bulk_conversion = all(
+            isinstance(dtype, (pd.Int32Dtype, pd.Float64Dtype))
+            or (isinstance(dtype, pd.StringDtype) and dtype.storage == "pyarrow")
             for dtype in obj.dtypes
         )
         destination = sqlalchemy.Table(
@@ -113,8 +114,8 @@ class PostgresIOManager(dg.ConfigurableIOManager):
             with driver.cursor() as cursor, cursor.copy(copy_statement) as copy:
                 for start in range(0, len(obj), self.batch_size):
                     batch = obj.iloc[start : start + self.batch_size]
-                    if arrow_strings:
-                        # Convert Arrow strings in bulk and let psycopg escape them.
+                    if use_bulk_conversion:
+                        # Box supported values and normalize nulls in one batch.
                         rows = map(tuple, batch.to_numpy(dtype=object, na_value=None))
                     else:
                         rows = converted_rows(batch, columns)

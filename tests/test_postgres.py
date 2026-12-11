@@ -12,7 +12,7 @@ import sqlalchemy
 from shapely.geometry import Point
 from sqlalchemy.dialects import postgresql
 
-from cfc_dagster_utils.managers._postgres import converted_rows
+from cfc_dagster_utils.managers._postgres import converted_rows, frame_columns
 from cfc_dagster_utils.managers.postgres import PostgresIOManager
 from cfc_dagster_utils.resources import PostgresResource
 
@@ -212,6 +212,52 @@ def test_arrow_string_batches(row_count: int, mock_ddl: MagicMock) -> None:
     transaction.__exit__.assert_called_once_with(None, None, None)
 
 
+@pytest.mark.parametrize("row_count", [0, 5])
+def test_bulk_conversion_with_nullable_numbers(
+    row_count: int, mock_ddl: MagicMock
+) -> None:
+    manager, conn, transaction, setup = _writer(batch_size=2)
+    context = _output_context()
+    frame = pd.DataFrame(
+        {
+            "cvegeo": pd.array(
+                ["001", "", None, "004", "005"], dtype="string[pyarrow]"
+            ),
+            "count": pd.array([-(2**31), None, 0, 2**31 - 1, 1], dtype="Int32"),
+            "average": pd.array([1.25, -0.0, None, float("inf"), 0.5], dtype="Float64"),
+            "all_missing": pd.array([None] * 5, dtype="Int32"),
+        }
+    ).iloc[:row_count]
+    original = frame.copy(deep=True)
+    reference_rows = list(converted_rows(frame, frame_columns(frame)))
+
+    with (
+        patch.object(PostgresResource, "begin", side_effect=[setup, transaction]),
+        patch("cfc_dagster_utils.managers.postgres.converted_rows") as convert,
+        patch.object(
+            pd.DataFrame, "to_numpy", autospec=True, side_effect=pd.DataFrame.to_numpy
+        ) as to_numpy,
+    ):
+        manager.handle_output(context, frame)
+
+    convert.assert_not_called()
+    assert [len(call.args[0]) for call in to_numpy.call_args_list] == (
+        [2, 2, 1] if row_count else []
+    )
+    written_rows = [call.args[0] for call in _copy(conn).write_row.call_args_list]
+    assert written_rows == reference_rows
+    assert [tuple(map(type, row)) for row in written_rows] == [
+        tuple(map(type, row)) for row in reference_rows
+    ]
+    assert [
+        column.type.compile(dialect=conn.dialect)
+        for column in mock_ddl.call_args.args[0].columns
+    ] == ["TEXT", "INTEGER", "DOUBLE PRECISION", "INTEGER"]
+    pd.testing.assert_frame_equal(frame, original)
+    assert context.add_output_metadata.call_args.args[0]["row_count"] == row_count
+    transaction.__exit__.assert_called_once_with(None, None, None)
+
+
 def test_geometry_metadata_and_empty_output() -> None:
     manager, conn, transaction, setup = _writer()
     frame = gpd.GeoDataFrame(
@@ -242,6 +288,13 @@ def test_geometry_column_requires_string_name() -> None:
     [
         pd.DataFrame({"id": [1, 2]}),
         pd.DataFrame({"id": ["1", "2"]}, dtype="string[pyarrow]"),
+        pd.DataFrame(
+            {
+                "id": pd.array(["001", "002"], dtype="string[pyarrow]"),
+                "count": pd.array([1, None], dtype="Int32"),
+                "average": pd.array([1.25, 0.5], dtype="Float64"),
+            }
+        ),
     ],
 )
 def test_failure_rolls_back_without_success_metadata(frame: pd.DataFrame) -> None:
