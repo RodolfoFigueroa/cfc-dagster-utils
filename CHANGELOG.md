@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v1.5.4 (2026-12-11)
+
+### Performance Improvements
+
+- Improve database writing
+  ([`4fdbd1a`](https://github.com/RodolfoFigueroa/cfc-dagster-utils/commit/4fdbd1a65b9a90248d5f96055e494812cadbe346))
+
+
 ## v1.5.3 (2026-11-27)
 
 ### Bug Fixes
