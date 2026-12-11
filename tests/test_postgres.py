@@ -175,6 +175,43 @@ def test_bounded_copy_and_metadata(size: int) -> None:
     transaction.__exit__.assert_called_once_with(None, None, None)
 
 
+@pytest.mark.parametrize("row_count", [0, 5])
+def test_arrow_string_batches(row_count: int, mock_ddl: MagicMock) -> None:
+    manager, conn, transaction, setup = _writer(batch_size=2)
+    context = _output_context()
+    expected = [
+        (None, ""),
+        ("", "001"),
+        ("00123", "México"),
+        ('a\t"b"\r\nc', r"\N"),
+        (r"\.", None),
+    ][:row_count]
+    frame = pd.DataFrame(expected, columns=["value", "other"], dtype="string[pyarrow]")
+    original = frame.copy(deep=True)
+
+    with (
+        patch.object(PostgresResource, "begin", side_effect=[setup, transaction]),
+        patch("cfc_dagster_utils.managers.postgres.converted_rows") as convert,
+        patch.object(
+            pd.DataFrame, "to_numpy", autospec=True, side_effect=pd.DataFrame.to_numpy
+        ) as to_numpy,
+    ):
+        manager.handle_output(context, frame)
+
+    convert.assert_not_called()
+    assert [len(call.args[0]) for call in to_numpy.call_args_list] == (
+        [2, 2, 1] if row_count else []
+    )
+    assert [call.args[0] for call in _copy(conn).write_row.call_args_list] == expected
+    assert all(
+        isinstance(column.type, sqlalchemy.Text)
+        for column in mock_ddl.call_args.args[0].columns
+    )
+    pd.testing.assert_frame_equal(frame, original)
+    assert context.add_output_metadata.call_args.args[0]["row_count"] == row_count
+    transaction.__exit__.assert_called_once_with(None, None, None)
+
+
 def test_geometry_metadata_and_empty_output() -> None:
     manager, conn, transaction, setup = _writer()
     frame = gpd.GeoDataFrame(
@@ -200,7 +237,14 @@ def test_geometry_column_requires_string_name() -> None:
     begin.assert_not_called()
 
 
-def test_failure_rolls_back_without_success_metadata() -> None:
+@pytest.mark.parametrize(
+    "frame",
+    [
+        pd.DataFrame({"id": [1, 2]}),
+        pd.DataFrame({"id": ["1", "2"]}, dtype="string[pyarrow]"),
+    ],
+)
+def test_failure_rolls_back_without_success_metadata(frame: pd.DataFrame) -> None:
     manager, conn, transaction, setup = _writer(1)
     context = _output_context()
     _copy(conn).write_row.side_effect = [None, RuntimeError("write failed")]
@@ -208,7 +252,7 @@ def test_failure_rolls_back_without_success_metadata() -> None:
         patch.object(PostgresResource, "begin", side_effect=[setup, transaction]),
         pytest.raises(RuntimeError, match="write failed"),
     ):
-        manager.handle_output(context, pd.DataFrame({"id": [1, 2]}))
+        manager.handle_output(context, frame)
     assert transaction.__exit__.call_args.args[0] is RuntimeError
     context.add_output_metadata.assert_not_called()
 
