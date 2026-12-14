@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v1.6.0 (2026-12-14)
+
+### Features
+
+- Add Azure blob storage component
+  ([`2e95f1d`](https://github.com/RodolfoFigueroa/cfc-dagster-utils/commit/2e95f1d8af3d90262c50bf78e25c4425dd6e5cac))
+
+
 ## v1.5.5 (2026-12-11)
 
 ### Performance Improvements
