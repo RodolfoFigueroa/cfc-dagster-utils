@@ -9,6 +9,7 @@ from cfc_dagster_utils._optional import raise_optional_dependency_error
 
 EXTRAS_ENV_VAR = "CFC_TEST_EXTRAS"
 DEPENDENCY_MODULES = {
+    "azure": ("dagster_azure",),
     "dagster": ("dagster",),
     "dvc": ("dvc",),
     "earthengine": ("ee",),
@@ -16,6 +17,7 @@ DEPENDENCY_MODULES = {
     "xarray": ("xarray",),
 }
 OPTIONAL_MODULES = {
+    "cfc_dagster_utils.components.azure": "azure",
     "cfc_dagster_utils.partitions": "dagster",
     "cfc_dagster_utils.resources": "postgres",
     "cfc_dagster_utils.managers.file": "dagster",
@@ -40,7 +42,7 @@ def _available_extras() -> set[str]:
         }
 
     available = set(filter(None, requested.split(",")))
-    if available & {"dvc", "earthengine", "postgres", "xarray"}:
+    if available & {"azure", "dvc", "earthengine", "postgres", "xarray"}:
         available.add("dagster")
     return available
 
@@ -48,6 +50,7 @@ def _available_extras() -> set[str]:
 def test_base_imports_do_not_require_extras() -> None:
     for module in (
         "cfc_dagster_utils",
+        "cfc_dagster_utils.components",
         "cfc_dagster_utils.managers",
         "cfc_dagster_utils.types",
         "cfc_dagster_utils.utils",

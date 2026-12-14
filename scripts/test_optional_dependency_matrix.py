@@ -12,6 +12,7 @@ TEST_PATH = "tests/test_optional_dependencies.py"
 EXTRAS_ENV_VAR = "CFC_TEST_EXTRAS"
 MATRIX = (
     ("base", ()),
+    ("azure", ("azure",)),
     ("dagster", ("dagster",)),
     ("dvc", ("dvc",)),
     ("earthengine", ("earthengine",)),
@@ -20,7 +21,7 @@ MATRIX = (
     ("dagster-earthengine", ("dagster", "earthengine")),
     ("dagster-xarray", ("dagster", "xarray")),
     ("earthengine-xarray", ("earthengine", "xarray")),
-    ("all", ("dagster", "dvc", "earthengine", "postgres", "xarray")),
+    ("all", ("azure", "dagster", "dvc", "earthengine", "postgres", "xarray")),
 )
 
 

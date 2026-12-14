@@ -10,7 +10,7 @@ Earth Engine and xarray support.
 uv add cfc-dagster-utils
 ```
 
-Install the extras needed by your project: `dagster`, `dvc`, `earthengine`,
+Install the extras needed by your project: `azure`, `dagster`, `dvc`, `earthengine`,
 `postgres`, or `xarray`. Extras can be combined:
 
 ```shell
