@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v1.7.0 (2026-12-16)
+
+### Features
+
+- Add Postgres table streaming
+  ([`77141ed`](https://github.com/RodolfoFigueroa/cfc-dagster-utils/commit/77141ed81113291e0d428efe4d2aedb8498403a1))
+
+
 ## v1.6.0 (2026-12-14)
 
 ### Features
