@@ -5,10 +5,14 @@ import geopandas as gpd
 import pandas as pd
 import pyarrow as pa
 import pytest
-from shapely import LinearRing, Point, Polygon, from_wkb, get_srid, has_z
+from shapely import LinearRing, Point, Polygon, from_wkb, from_wkt, get_srid, has_z
 from sqlalchemy.dialects import postgresql
 
-from cfc_dagster_utils.managers._postgres import converted_rows, frame_columns
+from cfc_dagster_utils.managers._postgres import (
+    bulk_rows,
+    converted_rows,
+    frame_columns,
+)
 
 WGS84 = 4326
 WEB_MERCATOR = 3857
@@ -176,6 +180,21 @@ def test_geometry_types_dimensions_nulls_and_crs() -> None:
     assert get_srid(from_wkb(rows[0][2])) == WEB_MERCATOR
     pd.testing.assert_frame_equal(frame, original)
     assert str(columns[1].sql_type.compile(dialect=postgresql.dialect())) == "geometry"
+
+
+def test_empty_ring_preserves_z_in_both_converters() -> None:
+    ring = from_wkt("LINEARRING Z EMPTY")
+    frame = gpd.GeoDataFrame(geometry=[ring, None], crs=WGS84)
+    columns = frame_columns(frame)
+    rows = list(bulk_rows(frame, columns))
+    assert rows == list(converted_rows(frame, columns))
+    line = from_wkb(rows[0][0])
+    assert line.geom_type == "LineString"
+    assert line.is_empty
+    assert has_z(line)
+    assert get_srid(line) == WGS84
+    assert rows[1] == (None,)
+    assert frame.geometry.iloc[0] is ring
 
 
 def test_geometry_without_crs_warns_and_uses_zero() -> None:

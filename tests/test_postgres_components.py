@@ -9,6 +9,7 @@ from cfc_dagster_utils.resources import PostgresResource
 
 TEST_PASSWORD = "secret"  # noqa: S105 - inert test credential.
 TEST_PORT = 5432
+DEFAULT_BATCH_SIZE = 1000
 
 
 def _connection(**kwargs: str) -> PostgresConnectionComponent:
@@ -33,6 +34,7 @@ def test_connection_component_wires_resource_and_io_manager() -> None:
     assert set(resources) == {"warehouse_resource", "warehouse_manager"}
     assert isinstance(resources["warehouse_resource"], PostgresResource)
     assert isinstance(resources["warehouse_manager"], PostgresIOManager)
+    assert resources["warehouse_manager"].batch_size == DEFAULT_BATCH_SIZE
 
 
 def test_connection_component_creates_configured_resource() -> None:

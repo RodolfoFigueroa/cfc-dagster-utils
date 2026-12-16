@@ -2,18 +2,25 @@
 
 import warnings
 from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, tzinfo
 from importlib import import_module
-from typing import Any
+from itertools import zip_longest
+from typing import TYPE_CHECKING, Any
 
 import geopandas as gpd
 import pandas as pd
 import sqlalchemy as sa
 from pandas.api import types as pt
-from shapely import LinearRing, LineString, set_srid, to_wkb
+from shapely import set_srid, to_wkb
+from sqlalchemy.dialects import postgresql
 
 from cfc_dagster_utils._optional import raise_optional_dependency_error
+
+if TYPE_CHECKING:
+    import numpy as np
+    from pyproj import CRS
 
 try:
     from geoalchemy2 import Geometry
@@ -92,6 +99,8 @@ class Column:
     sql_type: sa.types.TypeEngine
     convert: Callable[[Any], object]
     srid: int | None = None
+    timezone: str | timedelta | tzinfo | None = None
+    crs: "CRS | None" = None
 
 
 def geometry_srid(series: gpd.GeoSeries) -> int:
@@ -121,6 +130,20 @@ def numeric_column(name: str, series: pd.Series) -> Column:
     return Column(name, sql_type, convert)
 
 
+def _timezone_key(zone: str | tzinfo | None) -> str | timedelta | tzinfo | None:
+    if isinstance(zone, str):
+        # Arrow stores zone names and fixed offsets as strings.
+        zone = pd.DatetimeTZDtype(tz=zone).tz
+    if zone is None:
+        return None
+    # Only fixed zones have a date-independent offset. For regional zones,
+    # compare the IANA key across zoneinfo and pytz, preserving DST rules.
+    offset = zone.utcoffset(None)
+    if offset is not None:
+        return offset
+    return getattr(zone, "key", None) or getattr(zone, "zone", None) or zone
+
+
 def temporal_column(name: str, series: pd.Series) -> Column | None:
     dtype = series.dtype
     if is_date_column(series):
@@ -130,7 +153,10 @@ def temporal_column(name: str, series: pd.Series) -> Column | None:
         if timezone is None:
             timezone = getattr(getattr(dtype, "pyarrow_dtype", None), "tz", None)
         return Column(
-            name, sa.TIMESTAMP(timezone=timezone is not None), timestamp_value
+            name,
+            sa.TIMESTAMP(timezone=timezone is not None),
+            timestamp_value,
+            timezone=_timezone_key(timezone),
         )
     if pt.is_timedelta64_dtype(dtype):
         return Column(name, sa.BigInteger(), duration_value)
@@ -140,11 +166,13 @@ def temporal_column(name: str, series: pd.Series) -> Column | None:
 def column_spec(name: str, series: pd.Series) -> Column:
     dtype = series.dtype
     if isinstance(dtype, gpd.array.GeometryDtype):
+        geometry = gpd.GeoSeries(series)
         return Column(
             name,
             Geometry(geometry_type=None, srid=-1, spatial_index=False),
             text_value,
-            geometry_srid(gpd.GeoSeries(series)),
+            srid=geometry_srid(geometry),
+            crs=geometry.crs,
         )
     temporal = temporal_column(name, series)
     if temporal is not None:
@@ -163,6 +191,15 @@ def column_spec(name: str, series: pd.Series) -> Column:
     raise TypeError(msg)
 
 
+@contextmanager
+def error_note(note: str) -> Iterator[None]:
+    try:
+        yield
+    except BaseException as error:
+        error.add_note(note)
+        raise
+
+
 def frame_columns(frame: pd.DataFrame) -> list[Column]:
     if len(frame.columns) == 0:
         msg = "PostgreSQL outputs require at least one column"
@@ -172,7 +209,65 @@ def frame_columns(frame: pd.DataFrame) -> list[Column]:
     ):
         msg = "PostgreSQL outputs require unique, nonempty string column names"
         raise ValueError(msg)
-    return [column_spec(str(name), series) for name, series in frame.items()]
+    columns = []
+    for name, series in frame.items():
+        with error_note(f"Column {name!r}"):
+            columns.append(column_spec(str(name), series))
+    return columns
+
+
+def validate_batch(frame: pd.DataFrame, columns: list[Column]) -> None:
+    for index, (expected, actual) in enumerate(zip_longest(columns, frame.columns), 1):
+        if expected and isinstance(actual, str) and actual == expected.name:
+            continue
+        msg = "Batch column names and order must match the first frame"
+        error = ValueError(msg)
+        if expected:
+            error.add_note(f"Expected column {expected.name!r} at position {index}")
+        elif isinstance(actual, str):
+            error.add_note(f"Unexpected column {actual!r} at position {index}")
+        raise error
+    dialect = postgresql.dialect()
+    for expected, (_, series) in zip(columns, frame.items(), strict=True):
+        with error_note(f"Column {expected.name!r}"):
+            is_geometry = isinstance(series.dtype, gpd.array.GeometryDtype)
+            if is_geometry != (expected.srid is not None):
+                msg = f"Column {expected.name!r}: incompatible batch geometry type"
+                raise ValueError(msg)
+            if is_geometry:
+                # GeoPandas stores normalized CRSs. Equality respects axis order,
+                # even when two different CRSs would both resolve to SRID 0.
+                if gpd.GeoSeries(series).crs != expected.crs:
+                    msg = f"Column {expected.name!r}: incompatible batch CRS"
+                    raise ValueError(msg)
+                continue
+            current = column_spec(expected.name, series)
+            if (
+                expected.convert is not current.convert
+                or expected.timezone != current.timezone
+                or expected.sql_type.compile(dialect=dialect)
+                != current.sql_type.compile(dialect=dialect)
+            ):
+                msg = f"Column {expected.name!r}: incompatible batch type or time zone"
+                raise ValueError(msg)
+
+
+def _geometry_ewkb(geometries: "np.ndarray", srid: int) -> "np.ndarray":
+    # Shapely writes rings as LineStrings. Rebuilding them can lose Z or M.
+    return to_wkb(set_srid(geometries, srid), hex=True, include_srid=True)
+
+
+def bulk_rows(
+    batch: pd.DataFrame, columns: list[Column]
+) -> Iterator[tuple[object, ...]]:
+    # Own the slice before replacing geometry values, even for a single column.
+    data = batch.to_numpy(dtype=object, copy=True, na_value=None)
+    for index, column in enumerate(columns):
+        if column.srid is None:
+            continue
+        with error_note(f"Column {column.name!r}"):
+            data[:, index] = _geometry_ewkb(data[:, index], column.srid)
+    yield from map(tuple, data)
 
 
 def converted_rows(
@@ -181,19 +276,21 @@ def converted_rows(
     # Construct this frame only from a bounded slice. Never mutate the caller's frame.
     data = pd.DataFrame(batch, copy=True)
     for column in columns:
-        if column.srid is not None:
-            geometries = [
-                LineString(geom) if isinstance(geom, LinearRing) else geom
-                for geom in batch[column.name]
-            ]
-            data[column.name] = to_wkb(
-                set_srid(geometries, column.srid), hex=True, include_srid=True
+        if column.srid is None:
+            continue
+        with error_note(f"Column {column.name!r}"):
+            data[column.name] = _geometry_ewkb(
+                batch[column.name].to_numpy(), column.srid
             )
     for row in data.itertuples(index=False, name=None):
-        yield tuple(
-            convert_value(value, column)
-            for value, column in zip(row, columns, strict=True)
-        )
+        values = []
+        for value, column in zip(row, columns, strict=True):
+            try:
+                values.append(convert_value(value, column))
+            except BaseException as error:
+                error.add_note(f"Column {column.name!r}")
+                raise
+        yield tuple(values)
 
 
 def convert_value(value: object, column: Column) -> object:
@@ -202,8 +299,4 @@ def convert_value(value: object, column: Column) -> object:
         raise TypeError(msg)
     if pd.isna(value):
         return None
-    try:
-        return column.convert(value)
-    except (TypeError, ValueError, OverflowError) as error:
-        msg = f"Column {column.name!r}: cannot convert {type(value).__name__}"
-        raise ValueError(msg) from error
+    return column.convert(value)

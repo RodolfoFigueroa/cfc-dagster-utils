@@ -31,7 +31,7 @@ from cfc_dagster_utils.managers.postgres import PostgresIOManager
 
 With the `postgres` extra installed, use `PostgresIOManager` to save DataFrames
 or GeoDataFrames. Set `schema` and `table` in each asset's metadata. Missing
-schemas are created, and existing destination tables are replaced.
+schemas are created. The write fails if the destination table already exists.
 
 ```python
 import dagster as dg
