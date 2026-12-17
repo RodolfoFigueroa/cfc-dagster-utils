@@ -1,27 +1,23 @@
 import hashlib
 import json
 from contextlib import suppress
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 from importlib import import_module
 from pathlib import Path, PureWindowsPath
 from time import perf_counter
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, BinaryIO, Literal
 from urllib.parse import urlsplit
 
 from cfc_dagster_utils._optional import raise_optional_dependency_error
 from cfc_dagster_utils.components._azure_publication import (
-    Blob,
-    Owner,
     Publication,
-    RecordedBlob,
-    TreePublication,
     case_sensitive,
-    map_prefix,
-    write_record,
 )
 
 if TYPE_CHECKING:
     from azure.storage.blob import BlobClient, BlobServiceClient
+
+_MD5_BYTES = 16
 
 
 try:
@@ -73,23 +69,49 @@ def _validate_destination(destination: str) -> None:
     _reservation(destination)
 
 
+@dataclass(frozen=True)
+class _Blob:
+    name: str
+    etag: str
+    size_bytes: int
+    content_md5: bytes
+
+    def version(self, account: str, container: str) -> str:
+        identity = [
+            "azure-blob-v1",
+            account,
+            container,
+            self.name,
+            self.etag,
+            self.size_bytes,
+        ]
+        return hashlib.sha256(json.dumps(identity).encode()).hexdigest()
+
+
 @dataclass
 class _Progress:
     operation: str = "validate destination"
-    inspection: float = 0
-    verification: float = 0
-    transfer: float = 0.0
-    cleanup_pending: bool = False
-    reused: int = 0
-    reused_bytes: int = 0
+    reused: bool = False
 
 
 class AzureBlobInputComponent(dg.Component, dg.Resolvable, dg.Model):
-    """Prepare a blob or prefix and return its absolute local Path.
+    """Prepare one named Azure blob and return its absolute local file Path.
 
-    A blob produces a file path and a prefix produces a directory path.
-    Select the input with its readers to verify freshness. Workers must share
-    the same filesystem and mount paths. The IO manager handles the Path only.
+    Set ``key`` for the input asset, ``container`` and the literal ``blob`` name
+    for its source, and ``destination`` for one project-relative file.
+    Configuring a destination authorizes replacement of any regular file there.
+    The Dagster resource at ``resource_key`` (default ``azure_blob_storage``)
+    supplies the Azure client and credentials.
+
+    The producer must supply a whole-blob Content-MD5. By default,
+    ``download_policy: if_changed`` reuses any file with matching size and
+    MD5, even on the first run. Otherwise it downloads the blob. The ``always``
+    policy downloads on every run. Both verify size and MD5 before replacement.
+
+    Schedule only one writer per destination across runs. Workers and readers
+    must share the same filesystem and mount paths because the IO manager
+    passes only the Path. Select the input and its readers in the same run
+    to verify the file against Azure before reading it.
 
     Example for an input with key "inputs/stations"::
 
@@ -102,27 +124,19 @@ class AzureBlobInputComponent(dg.Component, dg.Resolvable, dg.Model):
     key: dg.ResolvedAssetKey
     container: str
     destination: str
-    blob: str | None = None
-    prefix: str | None = None
+    blob: str
     resource_key: str = "azure_blob_storage"
     download_policy: Literal["if_changed", "always"] = "if_changed"
-    verification_policy: Literal["checksum", "metadata"] = "checksum"
 
     def model_post_init(self, _context: object, /) -> None:
         if not self.key.path or not all(part.strip() for part in self.key.path):
             msg = "Asset key segments must not be blank"
             raise ValueError(msg)
-        for field in ("container", "destination", "resource_key", "blob", "prefix"):
+        for field in ("container", "destination", "resource_key", "blob"):
             value = getattr(self, field)
-            if value is not None and not value.strip():
+            if not value.strip():
                 msg = f"{field} must not be blank"
                 raise ValueError(msg)
-        if (self.blob is None) == (self.prefix is None):
-            msg = "Specify exactly one of blob or prefix"
-            raise ValueError(msg)
-        if self.prefix is not None and not self.prefix.endswith("/"):
-            msg = "prefix must end in /"
-            raise ValueError(msg)
         _validate_destination(self.destination)
 
     def build_defs(self, context: dg.ComponentLoadContext) -> dg.Definitions:
@@ -160,194 +174,68 @@ class AzureBlobInputComponent(dg.Component, dg.Resolvable, dg.Model):
         self, context: dg.AssetExecutionContext, root: Path
     ) -> dg.MaterializeResult[Path]:
         start = perf_counter()
-        publication = (
-            TreePublication(root, self.destination)
-            if self.prefix
-            else Publication(root, self.destination)
-        )
+        publication = Publication(root, self.destination)
         progress = _Progress()
         # Raise outside the exception context so Dagster cannot serialize SDK secrets.
         with suppress(Exception):
             _reservation(self.destination, sensitive=case_sensitive(root))
+            publication.validate_paths()
             progress.operation = "open Azure client"
             resource = getattr(context.resources, self.resource_key)
             with resource.get_client() as service:
                 account = _account(service.account_name, service.url)
-                owner = Owner(
-                    list(self.key.path),
-                    account,
-                    self.container,
-                    "prefix" if self.prefix else "blob",
-                    self.prefix or self.blob or "",
-                    self.destination,
-                )
-                progress.operation = (
-                    "verify destination ownership and pending transaction"
-                )
-                if isinstance(publication, TreePublication):
-                    blobs = self._prepare_prefix(service, owner, publication, progress)
-                else:
-                    blobs = self._prepare_blob(service, owner, publication, progress)
-                if progress.cleanup_pending:
-                    context.log.warning(
-                        "Azure publication committed for %s. "
-                        "Cleanup will retry on next execution.",
-                        self.destination,
-                    )
+                blob = self._prepare_blob(service, publication, progress)
                 progress.operation = "close Azure client"
-            size = sum(item.size_bytes for item in blobs)
             return dg.MaterializeResult(
                 asset_key=self.key,
                 value=publication.target,
-                data_version=dg.DataVersion(owner.version(blobs)),
+                data_version=dg.DataVersion(blob.version(account, self.container)),
                 metadata={
                     "destination": self.destination,
-                    "file_count": len(blobs),
-                    "size_bytes": size,
-                    "downloaded_bytes": size - progress.reused_bytes,
-                    "downloaded_file_count": len(blobs) - progress.reused,
-                    "reused_file_count": progress.reused,
+                    "size_bytes": blob.size_bytes,
+                    "downloaded_bytes": 0 if progress.reused else blob.size_bytes,
+                    "action": "reused" if progress.reused else "downloaded",
                     "download_policy": self.download_policy,
-                    "verification_policy": self.verification_policy,
-                    "remote_inspection_duration_ms": progress.inspection * 1000,
-                    "verification_duration_ms": progress.verification * 1000,
-                    "download_duration_ms": progress.transfer * 1000,
+                    "content_md5": blob.content_md5.hex(),
                     "duration_ms": (perf_counter() - start) * 1000,
                 },
             )
 
         msg = (
             f"Asset {self.key.to_user_string()} failed to {progress.operation} for "
-            f"{self.destination} (record {publication.record.relative_to(root)})"
+            f"{self.destination}"
         )
         raise dg.Failure(msg)
-
-    def _prepare_prefix(
-        self,
-        service: "BlobServiceClient",
-        owner: Owner,
-        publication: TreePublication,
-        progress: _Progress,
-    ) -> list[Blob]:
-        before = perf_counter()
-        records = publication.validate_tree(owner)
-        progress.verification = perf_counter() - before
-        progress.operation = "list prefix"
-        before = perf_counter()
-        blobs = _list_prefix(service, owner)
-        progress.inspection = perf_counter() - before
-        files = map_prefix(owner.selector, blobs, publication.target)
-        if self.download_policy == "always":
-            records = []
-        if records and [m.blob for m in records] == blobs:
-            progress.operation = "verify prefix"
-            before = perf_counter()
-            verified = _verify_tree(
-                publication.target,
-                files,
-                records,
-                trust_metadata=self.verification_policy == "metadata",
-            )
-            progress.verification += perf_counter() - before
-            if verified:
-                _recheck_prefix(service, owner, blobs, progress)
-                if verified != records:
-                    progress.operation = "refresh verified timestamps"
-                    write_record(publication.record, owner, verified)
-                progress.reused = len(blobs)
-                progress.reused_bytes = sum(blob.size_bytes for blob in blobs)
-                return blobs
-
-        progress.operation = "stage prefix"
-        with publication.stage_tree(files):
-            members = self._stage_members(
-                service, publication, files, records, progress
-            )
-            _recheck_prefix(service, owner, blobs, progress)
-            progress.operation = "publish prefix"
-            progress.cleanup_pending = not publication.publish_tree(owner, members)
-        return blobs
-
-    def _stage_members(
-        self,
-        service: "BlobServiceClient",
-        publication: TreePublication,
-        files: dict[Path, Blob],
-        records: list[RecordedBlob],
-        progress: _Progress,
-    ) -> list[RecordedBlob]:
-        previous = {m.blob: m for m in records}
-        members = []
-        for relative, blob in files.items():
-            path = publication.stage / relative
-            path.parent.mkdir(parents=True, exist_ok=True)
-            record = previous.get(blob)
-            before = perf_counter()
-            if record and record.copy_verified(publication.target / relative, path):
-                digest = record.sha256
-                progress.reused += 1
-                progress.reused_bytes += blob.size_bytes
-                progress.verification += perf_counter() - before
-            else:
-                progress.verification += perf_counter() - before
-                before = perf_counter()
-                client = service.get_blob_client(
-                    container=self.container, blob=blob.name
-                )
-                digest = _download(client, blob, path)
-                progress.transfer += perf_counter() - before
-            members.append(
-                RecordedBlob(publication.id, blob, digest, path.stat().st_mtime_ns)
-            )
-        return members
 
     def _prepare_blob(
         self,
         service: "BlobServiceClient",
-        owner: Owner,
         publication: Publication,
         progress: _Progress,
-    ) -> list[Blob]:
-        before = perf_counter()
-        record = publication.validate(owner)
-        progress.verification = perf_counter() - before
-
+    ) -> _Blob:
         progress.operation = "inspect blob"
-        before = perf_counter()
-        client = service.get_blob_client(container=self.container, blob=owner.selector)
-        blob = _inspect(client, owner.selector)
-        progress.inspection = perf_counter() - before
+        client = service.get_blob_client(container=self.container, blob=self.blob)
+        blob = _inspect(client, self.blob, progress)
 
         progress.operation = "verify local file"
-        mtime = None
-        if self.download_policy == "if_changed" and record is not None:
-            before = perf_counter()
-            mtime = record.verified_mtime(
-                publication.target,
-                blob,
-                trust_metadata=self.verification_policy == "metadata",
-            )
-            progress.verification += perf_counter() - before
+        progress.reused = self.download_policy == "if_changed" and publication.matches(
+            blob.size_bytes, blob.content_md5
+        )
 
-        if mtime is not None and record is not None:
-            progress.reused = 1
-            progress.reused_bytes = blob.size_bytes
-            progress.operation = "recheck blob"
-            progress.inspection += _recheck(client, blob)
-            if mtime != record.mtime_ns:
-                progress.operation = "refresh verified timestamp"
-                replace(record, mtime_ns=mtime).write(publication.record, owner)
+        if progress.reused:
+            _recheck(client, blob, progress)
+            progress.operation = "revalidate destination"
+            if publication.validate_paths() is None:
+                msg = "Local file disappeared"
+                raise FileNotFoundError(msg)
         else:
             progress.operation = "stage download"
-            with publication.staging() as stage:
-                before = perf_counter()
-                digest = _download(client, blob, stage)
-                progress.transfer = perf_counter() - before
-                progress.operation = "recheck blob"
-                progress.inspection += _recheck(client, blob)
+            with publication.staging() as output:
+                progress.operation = "download and verify blob"
+                _download(client, blob, output)
+                _recheck(client, blob, progress)
                 progress.operation = "publish file"
-                progress.cleanup_pending = not publication.publish(owner, blob, digest)
-        return [blob]
+        return blob
 
 
 def _account(name: str, url: str) -> str:
@@ -366,84 +254,48 @@ def _account(name: str, url: str) -> str:
     return f"{name.lower()}@{endpoint.hostname.rstrip('.')}:{port}"
 
 
-def _recheck(client: "BlobClient", blob: Blob) -> float:
-    before = perf_counter()
-    if _inspect(client, blob.name) != blob:
+def _recheck(client: "BlobClient", blob: _Blob, progress: _Progress) -> None:
+    progress.operation = "recheck blob"
+    if _inspect(client, blob.name, progress) != blob:
         msg = "Blob changed"
         raise ValueError(msg)
-    return perf_counter() - before
 
 
-def _inspect(client: "BlobClient", name: str) -> Blob:
+def _inspect(client: "BlobClient", name: str, progress: _Progress) -> _Blob:
     properties = client.get_blob_properties()
-    if not properties.etag or properties.size is None or properties.size < 0:
+    if (
+        not isinstance(properties.etag, str)
+        or not properties.etag.strip()
+        or type(properties.size) is not int
+        or properties.size < 0
+    ):
         msg = "Incomplete Azure properties"
         raise ValueError(msg)
-    return Blob(name, properties.etag, properties.size)
+    settings = getattr(properties, "content_settings", None)
+    digest = getattr(settings, "content_md5", None)
+    if not isinstance(digest, (bytes, bytearray)) or len(digest) != _MD5_BYTES:
+        label = urlsplit(name).path if "://" in name else name.partition("?")[0]
+        progress.operation += (
+            f" {label!r} (the producer must supply a valid whole-blob Content-MD5)"
+        )
+        msg = "Invalid Content-MD5"
+        raise ValueError(msg)
+    return _Blob(name, properties.etag, properties.size, bytes(digest))
 
 
-def _download(client: "BlobClient", blob: Blob, path: Path) -> str:
-    digest = hashlib.sha256()
+def _download(client: "BlobClient", blob: _Blob, output: BinaryIO) -> None:
+    md5 = hashlib.md5(usedforsecurity=False)
     count = 0
     stream = client.download_blob(
         etag=blob.etag,
         match_condition=import_module("azure.core").MatchConditions.IfNotModified,
+        # Content-MD5 and size describe the stored bytes even with Content-Encoding.
+        decompress=False,
     )
-    with path.open("xb") as output:
-        for chunk in stream.chunks():
-            count += output.write(chunk)
-            digest.update(chunk)
-    if count != blob.size_bytes:
-        msg = "Unexpected download size"
+    for chunk in stream.chunks():
+        count += output.write(chunk)
+        md5.update(chunk)
+    output.close()
+    if count != blob.size_bytes or md5.digest() != blob.content_md5:
+        msg = "Unexpected download size or Content-MD5"
         raise ValueError(msg)
-    return digest.hexdigest()
-
-
-def _list_prefix(service: "BlobServiceClient", owner: Owner) -> list[Blob]:
-    container = service.get_container_client(owner.container)
-    blobs = []
-    for item in container.list_blobs(name_starts_with=owner.selector):
-        if (
-            not item.name
-            or not item.name.startswith(owner.selector)
-            or item.size is None
-            or item.size < 0
-        ):
-            msg = "Invalid listing"
-            raise ValueError(msg)
-        if item.name.endswith("/") and item.size == 0:
-            continue
-        if item.name.endswith("/") or not item.etag:
-            msg = "Invalid prefix member"
-            raise ValueError(msg)
-        blobs.append(Blob(item.name, item.etag, item.size))
-    return sorted(blobs, key=lambda b: b.name)
-
-
-def _recheck_prefix(
-    service: "BlobServiceClient", owner: Owner, blobs: list[Blob], progress: _Progress
-) -> None:
-    progress.operation = "recheck prefix"
-    before = perf_counter()
-    if _list_prefix(service, owner) != blobs:
-        msg = "Prefix changed"
-        raise ValueError(msg)
-    progress.inspection += perf_counter() - before
-
-
-def _verify_tree(
-    target: Path,
-    files: dict[Path, Blob],
-    records: list[RecordedBlob],
-    *,
-    trust_metadata: bool,
-) -> list[RecordedBlob]:
-    verified = []
-    for relative, record in zip(files, records, strict=True):
-        mtime = record.verified_mtime(
-            target / relative, record.blob, trust_metadata=trust_metadata
-        )
-        if mtime is None:
-            return []
-        verified.append(replace(record, mtime_ns=mtime))
-    return verified

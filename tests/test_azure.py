@@ -24,19 +24,16 @@ attributes:
     "stations": """type: cfc_dagster_utils.components.azure.AzureBlobInputComponent
 attributes:
   key: inputs/stations
-  container: observations
-  blob: reference/stations-current.csv
-  destination: inputs/stations.csv
-  resource_key: azure_blob_storage
-  download_policy: if_changed
-  verification_policy: checksum
+  container: reference
+  blob: geography/stations.csv
+  destination: data/stations.csv
 """,
     "readings": """type: cfc_dagster_utils.components.azure.AzureBlobInputComponent
 attributes:
   key: inputs/readings
   container: observations
-  prefix: incoming/readings/
-  destination: inputs/readings
+  blob: incoming/readings/*.csv
+  destination: data/readings.csv
 """,
 }
 DEFAULT_KEY = "azure_blob_storage"
@@ -47,22 +44,18 @@ def _sample_tree(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     resource_key: str,
-    *,
-    include_resource: bool = True,
 ) -> dg.ComponentTree:
     monkeypatch.syspath_prepend(str(tmp_path))
     module = tmp_path / f"defs_{resource_key}_{tmp_path.name}"
     module.mkdir()
     (module / "__init__.py").touch()
     for name, example in SAMPLE_YAML.items():
-        if name == "resource" and not include_resource:
-            continue
         directory = module / name
         directory.mkdir()
         block = example
         if resource_key != DEFAULT_KEY:
             block = block.replace(DEFAULT_KEY, resource_key)
-            if name == "readings":
+            if name != "resource":
                 block += f"  resource_key: {resource_key}\n"
         (directory / "defs.yaml").write_text(block)
 
@@ -119,7 +112,6 @@ def test_distinct_op_names_and_sibling_paths(tmp_path: Path) -> None:
     keys = ["a/b", "c/b", "a__b"]
     inputs = [_input(f"datos/estación {i}", key) for i, key in enumerate(keys)]
     assert inputs[0].download_policy == "if_changed"
-    assert inputs[0].verification_policy == "checksum"
     defs = dg.Definitions.merge(
         *(component.build_defs(context) for component in inputs),
         dg.Definitions(resources={DEFAULT_KEY: object()}),
@@ -174,13 +166,8 @@ def test_unsafe_destination(destination: str) -> None:
         {"resource_key": ""},
         {"blob": " "},
         {"blob": None},
-        {"prefix": "both/"},
-        {"blob": None, "prefix": ""},
-        {"blob": None, "prefix": "unfinished"},
         {"download_policy": "if_missing"},
-        {"verification_policy": "existence"},
         {"download_policy": "unknown"},
-        {"verification_policy": "unknown"},
         {"credential": "unexpected"},
     ],
 )
@@ -190,20 +177,44 @@ def test_invalid_attributes(updates: dict[str, object]) -> None:
         AzureBlobInputComponent.model_validate(attrs | updates)
 
 
-def test_alternate_policies() -> None:
-    component = AzureBlobInputComponent(
-        key=dg.AssetKey("data"),
-        container="samples",
-        prefix="reports/",
-        destination="cache/reports",
-        download_policy="always",
-        verification_policy="metadata",
-    )
-    assert component.download_policy == "always"
-    assert component.verification_policy == "metadata"
+def test_blob_input_schema() -> None:
+    schema = AzureBlobInputComponent.model().model_json_schema()
+    assert set(schema["required"]) == {"key", "container", "blob", "destination"}
+    assert {"prefix", "verification_policy"}.isdisjoint(schema["properties"])
+    assert schema["properties"]["download_policy"]["default"] == "if_changed"
 
 
-@pytest.mark.parametrize("field", ["key", "container", "destination"])
+@pytest.mark.parametrize(
+    ("field", "value", "with_blob"),
+    [
+        ("prefix", "reports/", False),
+        ("prefix", "reports/", True),
+        ("verification_policy", "checksum", True),
+        ("verification_policy", "metadata", True),
+    ],
+)
+def test_removed_fields(field: str, value: str, *, with_blob: bool) -> None:
+    attrs = dict(_input("data"))
+    if not with_blob:
+        del attrs["blob"]
+    attrs[field] = value
+    with pytest.raises(ValueError, match=rf"{field}\s+Extra inputs"):
+        AzureBlobInputComponent.model_validate(attrs)
+    attrs["key"] = "input_data"
+    yaml = "\n".join(f"{name}: {attribute}" for name, attribute in attrs.items())
+    with pytest.raises(ValueError, match=rf"{field} at .*\s+Extra inputs"):
+        AzureBlobInputComponent.resolve_from_yaml(yaml)
+
+
+@pytest.mark.parametrize("option", ["", 'blob: " "', "blob: a\ndownload_policy: never"])
+def test_invalid_yaml(option: str) -> None:
+    with pytest.raises(ValueError, match="validation error"):
+        AzureBlobInputComponent.resolve_from_yaml(
+            f"key: inputs/data\ncontainer: reference\ndestination: data/file\n{option}"
+        )
+
+
+@pytest.mark.parametrize("field", ["key", "container", "destination", "blob"])
 def test_missing_required_attribute(field: str) -> None:
     attrs = dict(_input("data"))
     del attrs[field]
