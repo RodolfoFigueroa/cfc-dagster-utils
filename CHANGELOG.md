@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v1.8.0 (2026-12-17)
+
+### Features
+
+- Simplify Azure Blob component
+  ([`313eb8a`](https://github.com/RodolfoFigueroa/cfc-dagster-utils/commit/313eb8a4e246c4f51c016e8a99dfe3701579d93f))
+
+
 ## v1.7.0 (2026-12-16)
 
 ### Features
