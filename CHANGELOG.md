@@ -2,6 +2,14 @@
 
 <!-- version list -->
 
+## v2.0.0 (2026-12-31)
+
+### Features
+
+- Redesign storage API
+  ([`200fe9d`](https://github.com/RodolfoFigueroa/cfc-dagster-utils/commit/200fe9dce2ca24e9c70e87471c472ca9befc316d))
+
+
 ## v1.8.0 (2026-12-17)
 
 ### Features
