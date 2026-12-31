@@ -1,27 +1,32 @@
 import gzip
 import hashlib
 import os
+import stat
 from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
-from uuid import uuid4
+from unittest.mock import Mock, call
 
-import dagster as dg
 import pytest
 from azure.core import MatchConditions
+from azure.core.exceptions import (
+    ClientAuthenticationError,
+    ResourceModifiedError,
+    ResourceNotFoundError,
+    ServiceRequestError,
+)
+from dagster_azure.blob import AzureBlobStorageResource
+from dagster_azure.blob.resources import AzureBlobStorageAnonymousCredential
 
-from cfc_dagster_utils.components.azure import AzureBlobInputComponent
+from cfc_dagster_utils.exceptions import FileIntegrityError
+from cfc_dagster_utils.storage._publication import Publication
+from cfc_dagster_utils.storage.azure import AzureBlobFileStorageResource
 
-DEST = "inputs/local.csv"
-KEY = dg.AssetKey(["inputs", "stations"])
 NAME = "reference/* literal.csv"
-RESOURCE = "azure_blob_storage"
-STATE = ".cfc-dagster-utils/azure"
-RECORD = Path(STATE) / (hashlib.sha256(DEST.encode()).hexdigest() + ".json")
-SIGNED_URL = "https://private.example/file?sig=SECRET"
+URL = "https://first.invalid/?sig=SECRET"
+SERVICE_ERROR = "https://private.example/file?sig=SECRET Authorization: Bearer token"
+DATA = b"abcdef"
+_PRIVATE_MODE = 0o600
 
 
 def _settings(data: bytes) -> SimpleNamespace:
@@ -30,359 +35,414 @@ def _settings(data: bytes) -> SimpleNamespace:
     )
 
 
-class Storage:
-    def __init__(self, account: str = "first", data: bytes = b"abcdef") -> None:
-        self.data = data
-        self.service = Mock(
-            account_name=account,
-            url=f"https://{account}.blob.core.windows.net/?sig=SECRET",
-        )
-        self.client = self.service.get_blob_client.return_value
-        self.properties = SimpleNamespace(
-            etag='"v1"', size=len(data), content_settings=_settings(data)
-        )
-        self.client.get_blob_properties.return_value = self.properties
-        self.chunks = self.client.download_blob.return_value.chunks
-        self.chunks.return_value = [data[:3], data[3:]] if data else []
-        self.opens = self.closes = 0
-
-    @contextmanager
-    def get_client(self) -> Iterator[Mock]:
-        self.opens += 1
-        try:
-            yield self.service
-        finally:
-            self.closes += 1
-
-
-def _component(**updates: object) -> AzureBlobInputComponent:
-    return AzureBlobInputComponent.model_validate(
-        {
-            "key": KEY,
-            "container": "observations",
-            "blob": NAME,
-            "destination": DEST,
-        }
-        | updates
+def _storage(
+    cache: Path | None,
+    *,
+    url: str = URL,
+    container: str = "observations",
+    prefix: str | None = None,
+) -> AzureBlobFileStorageResource:
+    return AzureBlobFileStorageResource(
+        blob_storage_resource=AzureBlobStorageResource(
+            account_url=url, credential=AzureBlobStorageAnonymousCredential()
+        ),
+        container=container,
+        blob_prefix=prefix,
+        cache_directory=cache,
     )
 
 
-def _asset(root: Path, component: AzureBlobInputComponent) -> dg.AssetsDefinition:
-    context = replace(dg.ComponentTree.for_test().load_context, project_root=root)
-    assets = component.build_defs(context).assets
-    assert assets
-    (asset,) = assets
-    assert isinstance(asset, dg.AssetsDefinition)
-    return asset
-
-
-def _run(
-    root: Path, storage: Storage, *, failure: bool = False, **updates: object
-) -> dg.ExecuteInProcessResult:
-    component = _component(**updates)
-    reads = []
-
-    @dg.asset(ins={"prepared": dg.AssetIn(key=component.key)})
-    def consumer(prepared: Path) -> None:
-        reads.append(prepared)
-        assert prepared.is_absolute()
-        assert prepared.read_bytes() == storage.data
-
-    result = dg.materialize(
-        [_asset(root, component), consumer],
-        resources={component.resource_key: storage},
-        raise_on_error=False,
+def _set_data(blob: Mock, data: bytes) -> None:
+    blob.get_blob_properties.return_value = SimpleNamespace(
+        etag='"v1"', size=len(data), content_settings=_settings(data)
     )
-    assert result.success != failure
-    events = str(result.all_events)
-    assert "SECRET" not in events
-    assert "private.example" not in events
-    if failure:
-        assert not reads
-        assert not result.get_asset_materialization_events()
-        assert component.key.to_user_string() in events
-        assert component.destination in events
-    else:
-        assert reads == [root / component.destination]
-    assert storage.opens == storage.closes
-    return result
-
-
-def test_selection_and_zero_length(tmp_path: Path) -> None:
-    first, second = Storage(), Storage("second", b"")
-    second.properties.content_settings.content_md5 = bytearray(
-        second.properties.content_settings.content_md5
-    )
-    other = _component(
-        key=dg.AssetKey("other"),
-        resource_key="custom",
-        destination="empty",
-        blob="zero",
-    )
-    assets = [_asset(tmp_path, _component()), _asset(tmp_path, other)]
-    for key in (KEY, other.key):
-        result = dg.materialize(
-            assets, resources={RESOURCE: first, "custom": second}, selection=[key]
-        )
-        assert result.success
-        if key == KEY:
-            assert second.opens == 0
-            assert not (tmp_path / "empty").exists()
-    assert first.opens == first.closes == second.opens == second.closes == 1
-    inspections = 2
-    for resource, name in ((first, NAME), (second, "zero")):
-        resource.service.get_blob_client.assert_called_once_with(
-            container="observations", blob=name
-        )
-        assert resource.client.get_blob_properties.call_count == inspections
-        resource.client.download_blob.assert_called_once_with(
-            etag=resource.properties.etag,
-            match_condition=MatchConditions.IfNotModified,
-            decompress=False,
-        )
-        resource.service.get_container_client.assert_not_called()
-    assert (tmp_path / "empty").read_bytes() == b""
-
-
-def _materialization(result: dg.ExecuteInProcessResult) -> dg.AssetMaterialization:
-    (event,) = [
-        e for e in result.get_asset_materialization_events() if e.asset_key == KEY
-    ]
-    assert event.materialization
-    return event.materialization
-
-
-def _version(result: dg.ExecuteInProcessResult) -> str:
-    tags = _materialization(result).tags
-    assert tags
-    return tags["dagster/data_version"]
-
-
-def test_download_preserves_gzip_encoded_bytes(tmp_path: Path) -> None:
-    compressed = gzip.compress(b"station,temperature\nA,23\n")
-    storage = Storage(data=compressed)
-    storage.properties.content_settings.content_encoding = "gzip"
-
-    def download(*, decompress: bool = True, **_: object) -> Mock:
-        data = gzip.decompress(compressed) if decompress else compressed
-        return Mock(chunks=Mock(return_value=[data]))
-
-    storage.client.download_blob.side_effect = download
-    result = _run(tmp_path, storage)
-    assert (tmp_path / DEST).read_bytes() == compressed
-    metadata = _materialization(result).metadata
-    assert metadata["size_bytes"].value == len(compressed)
-    assert (
-        metadata["content_md5"].value
-        == hashlib.md5(compressed, usedforsecurity=False).hexdigest()
+    blob.download_blob.return_value.chunks.return_value = (
+        [data[:3], data[3:]] if data else []
     )
 
 
-@pytest.mark.usefixtures("check_logs")
-def test_version_independent_of_local_transfer(tmp_path: Path) -> None:
-    storage = Storage()
-    version = _version(_run(tmp_path, storage))
-    storage.client.download_blob.assert_called_once()
-
-    storage = Storage()
-    storage.service.url = "https://FIRST.blob.core.windows.net:443/?sig=ROTATED_SECRET"
-    assert _version(_run(tmp_path, storage)) == version
-    storage.client.download_blob.assert_not_called()
-    assert _version(_run(tmp_path, storage, download_policy="always")) == version
-    storage.client.download_blob.assert_called_once()
-    assert _version(_run(tmp_path, Storage(), destination="other.csv")) == version
+@pytest.fixture
+def service(monkeypatch: pytest.MonkeyPatch) -> Iterator[Mock]:
+    factory = Mock()
+    monkeypatch.setattr("dagster_azure.blob.resources.BlobServiceClient", factory)
+    service = factory.return_value
+    yield service
+    assert service.get_blob_client.call_count == factory.call_count
+    assert service.close.call_count == factory.call_count
+    assert service.get_blob_client.return_value.close.call_count == factory.call_count
 
 
-def test_distinct_source_versions(tmp_path: Path) -> None:
-    version = _version(_run(tmp_path, Storage()))
-    storage = Storage()
-    assert _version(_run(tmp_path, storage, container="other")) != version
-    assert _version(_run(tmp_path, storage, blob="other.csv")) != version
-    storage.service.account_name = "second"
-    assert _version(_run(tmp_path, storage)) != version
-    storage.service.account_name = "first"
-    storage.service.url = "https://first.blob.core.usgovcloudapi.net/?sig=SECRET"
-    assert _version(_run(tmp_path, storage)) != version
-    storage.client.download_blob.assert_not_called()
+@pytest.fixture
+def blob(service: Mock) -> Mock:
+    client = service.get_blob_client.return_value
+    _set_data(client, DATA)
+    return client
 
 
-@pytest.mark.parametrize("policy", ["if_changed", "always"])
-@pytest.mark.parametrize(
-    ("local", "remote"),
-    [
-        (None, b"abcdef"),
-        (b"short", b"abcdef"),
-        (b"edited", b"abcdef"),
-        (b"abcdef", b"abcdef"),
-        (None, b""),
-        (b"", b""),
-    ],
-)
-def test_local_file_policy(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    policy: str,
-    local: bytes | None,
-    remote: bytes,
+@pytest.fixture
+def target(tmp_path: Path, blob: Mock) -> Path:
+    path = _storage(tmp_path / "cache").download_to_cache(NAME)
+    blob.get_blob_properties.reset_mock()
+    blob.download_blob.reset_mock()
+    return path
+
+
+@pytest.mark.usefixtures("blob")
+def test_default_cache_and_override(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    storage = Storage(data=remote)
-    target = tmp_path / DEST
-    if local is not None:
-        target.parent.mkdir()
-        target.write_bytes(local)
-        os.utime(target, ns=(0, 0))
-    before = target.stat() if local is not None else None
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "user-cache"))
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "user-cache"))
+    default = _storage(None).download_to_cache(NAME)
+    assert default.is_relative_to(tmp_path)
+    assert "cfc-dagster-utils" in default.parts
+    other = _storage(tmp_path / "override").download_to_cache(NAME)
+    assert other.is_relative_to(tmp_path / "override")
+    assert default.read_bytes() == other.read_bytes() == DATA
+
+
+@pytest.mark.parametrize("data", [b"", DATA, gzip.compress(DATA)])
+def test_download_preserves_stored_bytes(
+    tmp_path: Path, service: Mock, blob: Mock, data: bytes
+) -> None:
+    _set_data(blob, data)
+    settings = blob.get_blob_properties.return_value.content_settings
+    settings.content_md5 = bytearray(settings.content_md5)
+    if data.startswith(b"\x1f\x8b"):
+        settings.content_encoding = "gzip"
+    path = _storage(tmp_path, prefix="root/").download_to_cache(NAME)
+    service.get_blob_client.assert_called_once_with(
+        container="observations", blob=f"root/{NAME}"
+    )
+    assert blob.method_calls == [
+        call.get_blob_properties(),
+        call.download_blob(
+            etag='"v1"', match_condition=MatchConditions.IfNotModified, decompress=False
+        ),
+        call.get_blob_properties(),
+        call.close(),
+    ]
+    assert path.is_absolute()
+    assert path.name == Path(NAME).name
+    assert stat.S_IMODE(path.stat().st_mode) == _PRIVATE_MODE
+    assert path.read_bytes() == data
+    assert list(tmp_path.iterdir()) == [path.parent]
+    assert list(path.parent.iterdir()) == [path]
+
+
+def test_distinct_cache_entries(tmp_path: Path, blob: Mock) -> None:
+    store = _storage(tmp_path)
+    versions = [
+        store.download_to_cache(NAME),
+        _storage(tmp_path, url="https://other.invalid").download_to_cache(NAME),
+        _storage(tmp_path, url="https://first.invalid:1234").download_to_cache(NAME),
+        _storage(tmp_path, container="other").download_to_cache(NAME),
+        _storage(tmp_path, prefix="other").download_to_cache(NAME),
+        store.download_to_cache("other/* literal.csv"),
+    ]
+    _set_data(blob, b"edited")
+    latest = store.download_to_cache(NAME)
+    assert latest.read_bytes() == b"edited"
+    assert len(set(versions)) == len(versions)
+    assert all(path.read_bytes() == DATA for path in versions)
+    paths = {*versions, latest}
+    assert {path.name for path in paths} == {Path(NAME).name}
+    assert set(tmp_path.iterdir()) == {path.parent for path in paths}
+    assert set(tmp_path.glob("*/*")) == paths
+    assert all("SECRET" not in str(path) for path in paths)
+
+
+@pytest.mark.parametrize(
+    "name",
+    ["../file", "/file", "C:file", "a/C:file", "a/..", "a/.", "a/", r"a/..\other", URL],
+)
+def test_invalid_name_before_acquisition(
+    tmp_path: Path, service: Mock, name: str
+) -> None:
+    with pytest.raises(ValueError, match="relative") as caught:
+        _storage(tmp_path).download_to_cache(name)
+    assert "SECRET" not in str(caught.value)
+    service.get_blob_client.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+def test_hit_after_etag_and_sas_change(
+    target: Path, blob: Mock, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = _storage(target.parents[1], url="https://FIRST.invalid:443/?sig=rotated")
+    blob.get_blob_properties.return_value.etag = '"v2"'
+    forbidden = Mock(side_effect=AssertionError("Unexpected staging"))
+    monkeypatch.setattr(Publication, "staging_path", forbidden)
     digest = Mock(wraps=hashlib.file_digest)
     monkeypatch.setattr(hashlib, "file_digest", digest)
-
-    monkeypatch.setattr(
-        "cfc_dagster_utils.components.azure.perf_counter", Mock(side_effect=[1, 1.25])
-    )
-    result = _run(tmp_path, storage, download_policy=policy)
-    should_hash = (
-        policy == "if_changed" and local is not None and len(local) == len(remote)
-    )
-    assert digest.call_count == int(should_hash)
-    if policy == "if_changed" and local == remote:
-        storage.client.download_blob.assert_not_called()
-        assert before is not None
-        assert target.stat().st_ino == before.st_ino
-        assert target.stat().st_mtime_ns == before.st_mtime_ns
-    else:
-        storage.client.download_blob.assert_called_once_with(
-            etag=storage.properties.etag,
-            match_condition=MatchConditions.IfNotModified,
-            decompress=False,
-        )
-        if before:
-            assert target.stat().st_ino != before.st_ino
-    assert target.read_bytes() == remote
-    assert set(tmp_path.rglob("*")) == {target.parent, target}
-    metadata = {k: v.value for k, v in _materialization(result).metadata.items()}
-    # The filesystem IO manager adds its own output path.
-    assert isinstance(metadata.pop("path"), str)
-    downloaded = storage.client.download_blob.called
-    assert metadata == {
-        "destination": DEST,
-        "size_bytes": len(remote),
-        "downloaded_bytes": len(remote) if downloaded else 0,
-        "action": "downloaded" if downloaded else "reused",
-        "download_policy": policy,
-        "content_md5": hashlib.md5(remote, usedforsecurity=False).hexdigest(),
-        "duration_ms": 250.0,
-    }
-
-
-def test_reuse_after_etag_change(tmp_path: Path) -> None:
-    version = _version(_run(tmp_path, Storage()))
-    target = tmp_path / DEST
     before = target.stat()
-    storage = Storage()
-    storage.properties.etag = '"v2"'
-    assert _version(_run(tmp_path, storage)) != version
-    inspections = 2
-    assert storage.client.get_blob_properties.call_count == inspections
-    storage.client.download_blob.assert_not_called()
+    assert store.download_to_cache(NAME) == target
     assert target.stat().st_ino == before.st_ino
     assert target.stat().st_mtime_ns == before.st_mtime_ns
-    assert target.read_bytes() == b"abcdef"
+    assert blob.get_blob_properties.call_args_list == [call(), call()]
+    digest.assert_called_once()
+    forbidden.assert_not_called()
+    blob.download_blob.assert_not_called()
 
 
-def test_preserved_timestamp_edit(tmp_path: Path) -> None:
-    _run(tmp_path, Storage())
-    target = tmp_path / DEST
-    timestamp = target.stat().st_mtime_ns
-    target.write_bytes(b"edited")
-    os.utime(target, ns=(timestamp, timestamp))
-    storage = Storage()
-    _run(tmp_path, storage)
-    storage.client.download_blob.assert_called_once()
-    assert target.read_bytes() == b"abcdef"
+@pytest.mark.parametrize("local", [None, b"short", b"edited"])
+def test_reacquire_missing_or_edited_file(
+    target: Path, blob: Mock, local: bytes | None
+) -> None:
+    if local is None:
+        target.unlink()
+    else:
+        timestamp = target.stat().st_mtime_ns
+        target.write_bytes(local)
+        os.utime(target, ns=(timestamp, timestamp))
+    assert _storage(target.parents[1]).download_to_cache(NAME) == target
+    assert target.read_bytes() == DATA
+    blob.download_blob.assert_called_once()
+    blob.upload_blob.assert_not_called()
 
 
-def test_legacy_files_ignored(tmp_path: Path) -> None:
-    target = tmp_path / DEST
-    record = tmp_path / RECORD
-    record.parent.mkdir(parents=True)
-    target.parent.mkdir()
-    old_id = uuid4()
-    legacy = {
-        record: b'{"schema_version":1,"asset_key":["other"]}',
-        record.with_suffix(".pending.json"): b"{",
-        target.with_name(f".{old_id}.previous"): b"backup",
-        target.with_name(f".{old_id}.stage"): b"orphan",
-        target.with_name("unrelated.csv"): b"mine",
-    }
-    for path, contents in legacy.items():
-        path.write_bytes(contents)
-    before = set(tmp_path.rglob("*"))
-    timestamps = {path: path.stat().st_mtime_ns for path in legacy}
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("etag", ""),
+        ("etag", None),
+        ("etag", "*"),
+        ("etag", "   "),
+        ("etag", '"v1"\n'),
+        ("etag", b"v1"),
+        ("size", None),
+        ("size", -1),
+        ("size", 6.0),
+        ("size", True),
+        ("content_settings", None),
+        ("content_settings", SimpleNamespace()),
+        ("content_settings", SimpleNamespace(content_md5=None)),
+        ("content_settings", SimpleNamespace(content_md5="1234567890123456")),
+        ("content_settings", SimpleNamespace(content_md5=b"x" * 15)),
+        ("content_settings", SimpleNamespace(content_md5=b"x" * 17)),
+    ],
+)
+def test_invalid_properties_before_local_writes(
+    tmp_path: Path, blob: Mock, field: str, value: object
+) -> None:
+    properties = blob.get_blob_properties.return_value
+    if value is None:
+        delattr(properties, field)
+    else:
+        setattr(properties, field, value)
+    with pytest.raises(FileIntegrityError) as caught:
+        _storage(tmp_path / "cache").download_to_cache(NAME)
+    if field == "content_settings":
+        assert "whole-blob Content-MD5" in str(caught.value)
+    blob.get_blob_properties.assert_called_once()
+    blob.download_blob.assert_not_called()
+    assert not list(tmp_path.iterdir())
+
+
+@pytest.mark.parametrize("hit", [True, False])
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"etag": '"v2"'},
+        {"size": 7},
+        {"content_settings": _settings(b"edited")},
+        {"content_settings": None},
+    ],
+)
+def test_remote_drift(
+    target: Path, blob: Mock, change: dict[str, object], *, hit: bool
+) -> None:
+    previous = DATA if hit else b"old"
+    target.write_bytes(previous)
+    initial = blob.get_blob_properties.return_value
+    final = SimpleNamespace(**(vars(initial) | change))
+    blob.get_blob_properties.side_effect = [initial, final]
+    with pytest.raises(FileIntegrityError):
+        _storage(target.parents[1]).download_to_cache(NAME)
+    assert blob.download_blob.call_count == int(not hit)
+    assert target.read_bytes() == previous
+    assert list(target.parent.iterdir()) == [target]
+
+
+@pytest.mark.parametrize(
+    ("error", "kind"),
+    [
+        (ResourceNotFoundError(SERVICE_ERROR), FileNotFoundError),
+        (ClientAuthenticationError(SERVICE_ERROR), PermissionError),
+        (ServiceRequestError(SERVICE_ERROR), OSError),
+        (RuntimeError(SERVICE_ERROR), OSError),
+    ],
+)
+@pytest.mark.parametrize("final", [True, False])
+def test_remote_failure_even_with_matching_copy(
+    target: Path, blob: Mock, error: Exception, kind: type[OSError], *, final: bool
+) -> None:
+    checks = blob.get_blob_properties
+    checks.side_effect = [checks.return_value, error] if final else [error]
+    with pytest.raises(kind) as caught:
+        _storage(target.parents[1]).download_to_cache(NAME)
+    assert type(caught.value) is kind
+    assert caught.value.__cause__ is caught.value.__context__ is None
+    diagnostic = str(caught.value)
+    assert all(text in diagnostic for text in ("Azure", "download", NAME))
+    assert all(
+        text not in diagnostic for text in ("SECRET", "private.example", "token")
+    )
+    blob.download_blob.assert_not_called()
+    assert target.read_bytes() == DATA
+
+
+def _broken_stream() -> Iterator[bytes]:
+    yield b"abc"
+    raise OSError(SERVICE_ERROR)
+
+
+@pytest.mark.parametrize("difference", [-1, 1])
+def test_wrong_size_with_matching_checksum(
+    tmp_path: Path, blob: Mock, difference: int
+) -> None:
+    blob.get_blob_properties.return_value.size += difference
+    with pytest.raises(FileIntegrityError, match="size"):
+        _storage(tmp_path).download_to_cache(NAME)
+    (directory,) = tmp_path.iterdir()
+    assert not list(directory.iterdir())
+
+
+def test_stage_edited_between_chunks(target: Path, blob: Mock) -> None:
+    # Exceed the file buffer so the first chunk is on disk before the edit.
+    first = b"a" * 100_000
+    _set_data(blob, first + b"b")
+
+    def chunks() -> Iterator[bytes]:
+        yield first
+        (stage,) = target.parents[1].glob("*/*.stage")
+        with stage.open("r+b") as other:
+            other.write(b"c")
+        yield b"b"
+
+    blob.download_blob.return_value.chunks.side_effect = chunks
+    with pytest.raises(FileIntegrityError, match="Content-MD5"):
+        _storage(target.parents[1]).download_to_cache(NAME)
+    assert list(target.parents[1].glob("*/*")) == [target]
+    assert target.read_bytes() == DATA
+
+
+def test_stage_edited_during_recheck(tmp_path: Path, blob: Mock) -> None:
+    def inspect() -> SimpleNamespace:
+        if blob.get_blob_properties.call_count > 1:
+            (stage,) = tmp_path.glob("*/*.stage")
+            stage.write_bytes(b"corrupted")
+        return blob.get_blob_properties.return_value
+
+    blob.get_blob_properties.side_effect = inspect
+    with pytest.raises(FileIntegrityError, match="staged file changed"):
+        _storage(tmp_path).download_to_cache(NAME)
+    (directory,) = tmp_path.iterdir()
+    assert not list(directory.iterdir())
+
+
+@pytest.mark.parametrize(
+    ("fault", "kind"),
+    [
+        ("condition", FileIntegrityError),
+        ("interrupted", OSError),
+        ("short", FileIntegrityError),
+        ("oversized", FileIntegrityError),
+        ("corrupt", FileIntegrityError),
+        ("disappeared", FileNotFoundError),
+    ],
+)
+@pytest.mark.parametrize("existing", [True, False])
+def test_failed_transfer(
+    target: Path,
+    blob: Mock,
+    fault: str,
+    kind: type[OSError],
+    *,
+    existing: bool,
+) -> None:
+    if existing:
+        target.write_bytes(b"old")
+    else:
+        target.unlink()
+    chunks = blob.download_blob.return_value.chunks
+    checks = blob.get_blob_properties
+    if fault == "condition":
+        blob.download_blob.side_effect = ResourceModifiedError(SERVICE_ERROR)
+    elif fault == "interrupted":
+        chunks.side_effect = _broken_stream
+    elif fault == "short":
+        chunks.return_value = [b"abc"]
+    elif fault == "oversized":
+        chunks.return_value = [b"abc", b"defg"]
+    elif fault == "corrupt":
+        chunks.return_value = [b"abc", b"deg"]
+    elif fault == "disappeared":
+        checks.side_effect = [checks.return_value, ResourceNotFoundError(SERVICE_ERROR)]
+    with pytest.raises(kind) as caught:
+        _storage(target.parents[1]).download_to_cache(NAME)
+    assert type(caught.value) is kind
+    assert caught.value.__cause__ is caught.value.__context__ is None
+    assert "SECRET" not in str(caught.value)
+    if existing:
+        assert target.read_bytes() == b"old"
+    assert list(target.parent.iterdir()) == ([target] if existing else [])
+
+
+def test_failed_replace_preserves_existing_copy(
+    target: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     target.write_bytes(b"old")
-    storage = Storage()
-    _run(tmp_path, storage)
-    _run(tmp_path, storage)
-    storage.client.download_blob.assert_called_once()
-    assert target.read_bytes() == b"abcdef"
-    assert set(tmp_path.rglob("*")) == before | {target}
-    for path, contents in legacy.items():
-        assert path.read_bytes() == contents
-        assert path.stat().st_mtime_ns == timestamps[path]
+    monkeypatch.setattr(os, "replace", Mock(side_effect=OSError(SERVICE_ERROR)))
+    with pytest.raises(OSError, match="download") as caught:
+        _storage(target.parents[1]).download_to_cache(NAME)
+    assert caught.value.__cause__ is caught.value.__context__ is None
+    assert "SECRET" not in str(caught.value)
+    assert target.read_bytes() == b"old"
+    assert list(target.parent.iterdir()) == [target]
 
 
-@pytest.mark.parametrize("policy", ["if_changed", "always"])
-@pytest.mark.parametrize("kind", ["directory", "fifo", "file_parent"])
-def test_nonregular_destination(tmp_path: Path, policy: str, kind: str) -> None:
-    target = tmp_path / DEST
+@pytest.mark.parametrize(
+    "kind", ["directory", "fifo", "file_parent", "root_link", "parent_link", "link"]
+)
+def test_unsafe_destination(
+    target: Path, tmp_path: Path, blob: Mock, kind: str
+) -> None:
+    target.unlink()
+    other = tmp_path / "other"
     if kind == "file_parent":
+        target.parent.rmdir()
         target.parent.write_bytes(b"mine")
     elif kind == "directory":
-        target.mkdir(parents=True)
-    else:
-        target.parent.mkdir()
+        target.mkdir()
+    elif kind == "fifo":
         os.mkfifo(target)
-    before = set(tmp_path.rglob("*"))
-    storage = Storage()
-    _run(tmp_path, storage, failure=True, download_policy=policy)
-    assert set(tmp_path.rglob("*")) == before
-    assert storage.opens == 0
-
-
-def test_symlink_root(tmp_path: Path) -> None:
-    root = tmp_path / "project"
-    other = tmp_path / "other"
-    other.mkdir()
-    root.symlink_to(other)
-    _run(root, Storage(), failure=True)
-    assert root.is_symlink()
-    assert not list(other.iterdir())
-
-
-@pytest.mark.parametrize("path", ["inputs", DEST])
-@pytest.mark.parametrize("outside", [True, False])
-def test_links(tmp_path: Path, path: str, *, outside: bool) -> None:
-    root = tmp_path / "project"
-    link = root / path
-    link.parent.mkdir(parents=True)
-    other = (tmp_path if outside else root) / "other"
-    if path == DEST:
-        other.write_bytes(b"mine")
-    else:
+    elif kind in {"root_link", "parent_link"}:
+        target.parent.rmdir()
+        alias = target.parent
+        if kind == "root_link":
+            alias = alias.parent
+            alias.rmdir()
         other.mkdir()
-    link.symlink_to(other)
+        alias.symlink_to(other)
+    else:
+        other.write_bytes(b"mine")
+        target.symlink_to(other)
     before = set(tmp_path.rglob("*"))
-    _run(root, Storage(), failure=True)
+    with pytest.raises(ValueError, match="path"):
+        _storage(target.parents[1]).download_to_cache(NAME)
+    blob.download_blob.assert_not_called()
     assert set(tmp_path.rglob("*")) == before
-    assert link.is_symlink()
 
 
-def test_parent_swapped_during_download(tmp_path: Path) -> None:
-    target = tmp_path / DEST
-    target.parent.mkdir()
+def test_parent_swapped_during_download(
+    target: Path, tmp_path: Path, blob: Mock
+) -> None:
     target.write_bytes(b"old")
     moved = tmp_path / "moved"
     other = tmp_path / "other"
     other.mkdir()
-    storage = Storage()
 
     def swap_parent() -> Iterator[bytes]:
         yield b"abc"
@@ -392,9 +452,9 @@ def test_parent_swapped_during_download(tmp_path: Path) -> None:
         target.parent.symlink_to(other)
         yield b"def"
 
-    storage.chunks.side_effect = swap_parent
-    result = _run(tmp_path, storage, failure=True)
-    assert "publish file" in str(result.all_events)
+    blob.download_blob.return_value.chunks.side_effect = swap_parent
+    with pytest.raises(ValueError, match="path"):
+        _storage(target.parents[1]).download_to_cache(NAME)
     assert target.parent.is_symlink()
     assert list(moved.iterdir()) == [moved / target.name]
     assert (moved / target.name).read_bytes() == b"old"
@@ -402,294 +462,79 @@ def test_parent_swapped_during_download(tmp_path: Path) -> None:
     assert unrelated.read_bytes() == b"unrelated"
 
 
-def test_stage_swapped_during_download(tmp_path: Path) -> None:
-    target = tmp_path / DEST
-    target.parent.mkdir()
+def test_stage_swapped_before_stream_starts(
+    target: Path, tmp_path: Path, blob: Mock
+) -> None:
     target.write_bytes(b"old")
     other = tmp_path / "other"
     other.write_bytes(b"mine")
-    storage = Storage()
 
-    def swap_stage() -> Iterator[bytes]:
-        yield b"abc"
+    def swap_stage(**_: object) -> Mock:
         (stage,) = target.parent.glob("*.stage")
         stage.unlink()
         stage.symlink_to(other)
-        yield b"def"
+        return blob.download_blob.return_value
 
-    storage.chunks.side_effect = swap_stage
-    result = _run(tmp_path, storage, failure=True)
-    assert "publish file" in str(result.all_events)
+    blob.download_blob.side_effect = swap_stage
+    with pytest.raises(ValueError, match="path"):
+        _storage(target.parents[1]).download_to_cache(NAME)
     assert target.read_bytes() == b"old"
     assert other.read_bytes() == b"mine"
     (link,) = target.parent.glob("*.stage")
     assert link.is_symlink()
 
 
-@pytest.mark.parametrize("policy", ["if_changed", "always"])
-def test_target_swapped_during_recheck(tmp_path: Path, policy: str) -> None:
-    target = tmp_path / DEST
-    target.parent.mkdir()
-    target.write_bytes(b"abcdef")
+@pytest.mark.parametrize("hit", [True, False])
+def test_target_swapped_during_recheck(
+    target: Path, tmp_path: Path, blob: Mock, *, hit: bool
+) -> None:
+    if not hit:
+        target.write_bytes(b"old")
     other = tmp_path / "other"
     other.write_bytes(b"mine")
-    storage = Storage()
 
     def inspect() -> SimpleNamespace:
-        if storage.client.get_blob_properties.call_count > 1:
+        if blob.get_blob_properties.call_count > 1:
             target.unlink()
             target.symlink_to(other)
-        return storage.properties
+        return blob.get_blob_properties.return_value
 
-    storage.client.get_blob_properties.side_effect = inspect
-    _run(tmp_path, storage, failure=True, download_policy=policy)
-    assert storage.client.download_blob.call_count == int(policy == "always")
+    blob.get_blob_properties.side_effect = inspect
+    with pytest.raises(ValueError, match="path"):
+        _storage(target.parents[1]).download_to_cache(NAME)
+    assert blob.download_blob.call_count == int(not hit)
     assert target.is_symlink()
     assert other.read_bytes() == b"mine"
     assert list(target.parent.iterdir()) == [target]
 
 
-def _broken_stream() -> Iterator[bytes]:
-    yield b"abc"
-    raise OSError(SIGNED_URL)
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_overlapping_misses(target: Path, blob: Mock, *, interrupted: bool) -> None:
+    target.unlink()
+    store = _storage(target.parents[1])
+    stages = []
 
+    def second() -> Iterator[bytes]:
+        stages.extend(target.parent.glob("*.stage"))
+        yield b"abc"
+        assert not target.exists()
+        yield b"def"
 
-@pytest.mark.parametrize("policy", ["if_changed", "always"])
-@pytest.mark.parametrize(
-    "invalid",
-    [
-        {"etag": ""},
-        {"etag": None},
-        {"size": None},
-        {"size": -1},
-        {"size": 6.0},
-        {"content_settings": None},
-        {"content_settings": SimpleNamespace()},
-        {"content_settings": SimpleNamespace(content_md5=None)},
-        {"content_settings": SimpleNamespace(content_md5="1234567890123456")},
-        {"content_settings": SimpleNamespace(content_md5=b"x" * 15)},
-        {"content_settings": SimpleNamespace(content_md5=b"x" * 17)},
-    ],
-)
-def test_invalid_properties_before_local_writes(
-    tmp_path: Path, policy: str, invalid: dict[str, object]
-) -> None:
-    storage = Storage()
-    vars(storage.properties).update(invalid)
-    result = _run(tmp_path, storage, download_policy=policy, failure=True)
-    storage.client.get_blob_properties.assert_called_once()
-    storage.client.download_blob.assert_not_called()
-    assert not list(tmp_path.iterdir())
-    events = str(result.all_events)
-    assert "inspect blob" in events
-    if "content_settings" in invalid:
-        assert NAME in events
-        assert "producer" in events
-        assert "whole-blob Content-MD5" in events
+    def first() -> Iterator[bytes]:
+        yield b"abc"
+        assert store.download_to_cache(NAME) == target
+        assert target.read_bytes() == DATA
+        if interrupted:
+            raise OSError(SERVICE_ERROR)
+        yield b"def"
 
-
-@pytest.mark.parametrize("policy", ["if_changed", "always"])
-@pytest.mark.parametrize("final", [False, True])
-def test_missing_settings_diagnostics(
-    tmp_path: Path,
-    capfd: pytest.CaptureFixture[str],
-    caplog: pytest.LogCaptureFixture,
-    policy: str,
-    *,
-    final: bool,
-) -> None:
-    _run(tmp_path, Storage(), blob=SIGNED_URL)
-    storage = Storage()
-    missing = SimpleNamespace(etag='"v1"', size=6)
-    storage.client.get_blob_properties.side_effect = (
-        [storage.properties, missing] if final else [missing]
-    )
-    result = _run(
-        tmp_path, storage, blob=SIGNED_URL, download_policy=policy, failure=True
-    )
-    output = str(result.all_events) + str(capfd.readouterr()) + caplog.text
-    assert ("recheck blob" if final else "inspect blob") in output
-    assert "/file" in output
-    assert "whole-blob Content-MD5" in output
-    assert "SECRET" not in output
-    assert "private.example" not in output
-    assert storage.client.download_blob.call_count == int(final and policy == "always")
-    assert (tmp_path / DEST).read_bytes() == b"abcdef"
-
-
-@pytest.mark.parametrize("policy", ["if_changed", "always"])
-@pytest.mark.parametrize(
-    "change",
-    [{"etag": '"v2"'}, {"size": 7}, {"content_settings": _settings(b"edited")}],
-)
-def test_remote_drift(tmp_path: Path, policy: str, change: dict[str, object]) -> None:
-    _run(tmp_path, Storage())
-    target = tmp_path / DEST
-    before = target.stat()
-    storage = Storage()
-    final = SimpleNamespace(**(vars(storage.properties) | change))
-    storage.client.get_blob_properties.side_effect = [storage.properties, final]
-    result = _run(tmp_path, storage, download_policy=policy, failure=True)
-    assert "recheck blob" in str(result.all_events)
-    assert storage.client.download_blob.call_count == int(policy == "always")
-    assert target.stat().st_ino == before.st_ino
-    assert target.stat().st_mtime_ns == before.st_mtime_ns
-    assert target.read_bytes() == b"abcdef"
+    blob.download_blob.return_value.chunks.side_effect = [first(), second()]
+    if interrupted:
+        with pytest.raises(OSError, match="download"):
+            store.download_to_cache(NAME)
+    else:
+        assert store.download_to_cache(NAME) == target
+    first_stage, second_stage = stages
+    assert first_stage != second_stage
+    assert target.read_bytes() == DATA
     assert list(target.parent.iterdir()) == [target]
-
-
-def _apply_fault(storage: Storage, fault: str, monkeypatch: pytest.MonkeyPatch) -> None:
-    properties = storage.client.get_blob_properties
-    if fault == "denied":
-        properties.side_effect = PermissionError(SIGNED_URL)
-    elif fault == "missing":
-        properties.side_effect = FileNotFoundError(SIGNED_URL)
-    elif fault == "condition":
-        storage.client.download_blob.side_effect = RuntimeError(SIGNED_URL)
-    elif fault == "interrupted":
-        storage.chunks.side_effect = _broken_stream
-    elif fault == "short":
-        storage.chunks.return_value = [b"abc"]
-        storage.properties.content_settings = _settings(b"abc")
-    elif fault == "oversized":
-        storage.chunks.return_value = [b"abc", b"defg"]
-        storage.properties.content_settings = _settings(b"abcdefg")
-    elif fault == "corrupt":
-        storage.chunks.return_value = [b"abc", b"deg"]
-    elif fault == "disappeared":
-        properties.side_effect = [storage.properties, FileNotFoundError(SIGNED_URL)]
-    else:
-        monkeypatch.setattr(os, "replace", Mock(side_effect=OSError(SIGNED_URL)))
-
-
-@pytest.fixture
-def check_logs(
-    capfd: pytest.CaptureFixture[str], caplog: pytest.LogCaptureFixture
-) -> Iterator[None]:
-    yield
-    output = str(capfd.readouterr()) + caplog.text
-    assert "SECRET" not in output
-    assert "private.example" not in output
-
-
-@pytest.mark.usefixtures("check_logs")
-@pytest.mark.parametrize("policy", ["if_changed", "always"])
-@pytest.mark.parametrize("existing", [True, False])
-@pytest.mark.parametrize(
-    "fault",
-    [
-        "denied",
-        "missing",
-        "condition",
-        "interrupted",
-        "short",
-        "oversized",
-        "corrupt",
-        "disappeared",
-        "replace",
-    ],
-)
-def test_failed_transfer(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fault: str,
-    policy: str,
-    *,
-    existing: bool,
-) -> None:
-    target = tmp_path / DEST
-    if existing:
-        target.parent.mkdir()
-        target.write_bytes(b"old")
-    storage = Storage()
-    _apply_fault(storage, fault, monkeypatch)
-    result = _run(tmp_path, storage, failure=True, download_policy=policy)
-    if fault == "replace":
-        assert "publish file" in str(result.all_events)
-    if fault in {"denied", "missing"}:
-        storage.client.download_blob.assert_not_called()
-    else:
-        storage.client.download_blob.assert_called_once_with(
-            etag=storage.properties.etag,
-            match_condition=MatchConditions.IfNotModified,
-            decompress=False,
-        )
-    if existing:
-        assert target.read_bytes() == b"old"
-        assert set(tmp_path.rglob("*")) == {target, target.parent}
-    else:
-        assert set(tmp_path.rglob("*")) <= {target.parent}
-
-
-@pytest.mark.parametrize("policy", ["if_changed", "always"])
-def test_offline_matching_copy(tmp_path: Path, policy: str) -> None:
-    _run(tmp_path, Storage())
-    storage = Storage()
-    storage.client.get_blob_properties.side_effect = PermissionError
-    _run(tmp_path, storage, download_policy=policy, failure=True)
-    storage.client.get_blob_properties.assert_called_once()
-    storage.client.download_blob.assert_not_called()
-    assert (tmp_path / DEST).read_bytes() == b"abcdef"
-
-
-@pytest.mark.parametrize("key", ["input", "raw/estación", "raw/2026 summary"])
-def test_preserve_asset_key(tmp_path: Path, key: str) -> None:
-    resolved = dg.AssetKey.from_user_string(key)
-
-    @dg.asset(ins={"prepared": dg.AssetIn(key=resolved)})
-    def reader(prepared: Path) -> None:
-        assert prepared.read_bytes() == b"abcdef"
-
-    result = dg.materialize(
-        [_asset(tmp_path, _component(key=resolved)), reader],
-        resources={RESOURCE: Storage()},
-    )
-    assert resolved in {
-        event.asset_key for event in result.get_asset_materialization_events()
-    }
-
-
-@pytest.mark.parametrize("in_memory", [False, True])
-def test_consumer_follows_destination(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, in_memory: bool
-) -> None:
-    received = []
-
-    @dg.asset(ins={"stations": dg.AssetIn(key_prefix="inputs")})
-    def reader(stations: Path) -> None:
-        received.append((stations, stations.read_bytes()))
-
-    execute = dg.materialize_to_memory if in_memory else dg.materialize
-    for destination, data in [(DEST, b"original"), ("Other/Stations.csv", b"new")]:
-        monkeypatch.chdir(tmp_path)
-        source = _asset(Path("project"), _component(destination=destination))
-        monkeypatch.chdir(tmp_path.parent)
-        result = execute([source, reader], resources={RESOURCE: Storage(data=data)})
-        assert result.success
-        assert received[-1] == (tmp_path / "project" / destination, data)
-
-
-def test_output_failure_preserves_publication(tmp_path: Path) -> None:
-    storage = Storage()
-    attempted = []
-
-    class FailingManager(dg.IOManager):
-        def handle_output(self, context: dg.OutputContext, obj: object) -> None:
-            attempted.append((context.asset_key, obj))
-            raise OSError
-
-        def load_input(self, context: dg.InputContext) -> object:
-            pytest.fail(f"Unexpected load for {context.asset_key}")
-
-    result = dg.materialize(
-        [_asset(tmp_path, _component())],
-        resources={RESOURCE: storage, "io_manager": FailingManager()},
-        raise_on_error=False,
-    )
-    assert attempted == [(KEY, tmp_path / DEST)]
-    assert not result.success
-    assert not result.get_asset_materialization_events()
-    assert (tmp_path / DEST).read_bytes() == b"abcdef"
-    _run(tmp_path, storage)
-    storage.client.download_blob.assert_called_once()
-    assert set(tmp_path.rglob("*")) == {tmp_path / "inputs", tmp_path / DEST}

@@ -1,9 +1,13 @@
-from collections.abc import Callable
+from collections.abc import Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from pathlib import Path
-from typing import Literal, overload
+from typing import Any, get_args, get_origin
 
 from cfc_dagster_utils._optional import raise_optional_dependency_error
-from cfc_dagster_utils.types import DFType, T
+from cfc_dagster_utils.serializers import FileSerializer
+from cfc_dagster_utils.serializers._candidate import output_metadata
+from cfc_dagster_utils.storage._managed import acquire_path, stage_file
+from cfc_dagster_utils.storage._paths import validate_relative_path
 
 try:
     import dagster as dg
@@ -15,259 +19,196 @@ except ModuleNotFoundError as error:
         extra="dagster",
     )
 
-
-_ResolvedFilePath = Path | dict[str, Path]
-
-
-class PathResource(dg.ConfigurableResource):
-    """Dagster resource providing a base output directory path for file-based IO
-    managers.
-
-    Args:
-        out_path: The root directory path where assets are stored.
-
-    Attributes:
-        out_path: The root directory path where assets are stored.
-    """
-
-    out_path: str
+_PLACEHOLDER = "{partition_key}"
 
 
-class _BaseFileManager(dg.ConfigurableIOManager):
-    """Base class for Dagster IO managers that read/write to/from files.
+def _safe_name(value: str) -> str:
+    return "<URL>" if "://" in value else value.partition("?")[0]
 
-    Handles path resolution for both partitioned and non-partitioned assets.
-    Subclasses must implement ``handle_output`` and ``_load_from_path``.
 
-    Args:
-        path_resource: A resource dependency providing the root output directory path.
-        extension: The file extension to use.
+@contextmanager
+def _file_operation(
+    operation: str,
+    asset_key: dg.AssetKey,
+    storage: object,
+    location: object,
+    key: str | None = None,
+) -> Iterator[None]:
+    try:
+        yield
+    except Exception as error:
+        name = asset_key.to_user_string()
+        description = f"Cannot {operation} asset {name!r}"
+        if key is not None:
+            description += f" partition {_safe_name(key)!r}"
+        description += f" on {type(storage).__name__}"
+        if isinstance(location, str):
+            description += f" at {_safe_name(location)!r}"
+        if isinstance(error, OSError) and error.strerror:
+            error.strerror = f"{description}: {error.strerror}"
+        elif type(error) in {ValueError, TypeError} or (
+            isinstance(error, OSError) and len(error.args) == 1
+        ):
+            error.args = (f"{description}: {error}",)
+        else:
+            # Preserve structured serializer exceptions such as JSONDecodeError.
+            error.add_note(description)
+        raise
 
-    Attributes:
-        path_resource: A resource dependency providing the root output directory path.
-        extension: The file extension to use.
-    """
 
-    path_resource: dg.ResourceDependency[PathResource]
-    extension: str
+def _single_partition(context: dg.InputContext | dg.OutputContext) -> str | None:
+    if not context.has_asset_partitions:
+        return None
+    keys = context.asset_partition_keys
+    if len(keys) != 1:
+        msg = f"Expected exactly one asset partition, got {len(keys)}"
+        raise ValueError(msg)
+    return keys[0]
 
-    def _get_single_partition_key_path(
-        self, partition_key: str, asset_dir: Path
-    ) -> Path:
-        """Resolve the file path for a single partition key within an asset directory.
 
-        Partition keys containing ``|`` are treated as multi-dimensional and mapped to
-        nested subdirectory segments.
+def _validate_segment(part: str) -> None:
+    validate_relative_path(part)
+    if "/" in part:
+        msg = "An asset or partition key segment cannot contain a slash"
+        raise ValueError(msg)
 
-        Args:
-            partition_key: The partition key string, with ``|`` as segment separator.
-            asset_dir: The root directory for the asset.
 
-        Returns:
-            The resolved file path including the configured extension.
-        """
+def _partition_segments(
+    context: dg.InputContext | dg.OutputContext, key: str
+) -> Sequence[str]:
+    try:
+        definition = context.asset_partitions_def
+    except dg.DagsterInvariantViolationError:
+        # Dagster's context builders also accept keys without a definition.
+        definition = None
+    if isinstance(definition, dg.MultiPartitionsDefinition):
+        multi_key = definition.get_partition_key_from_str(key)
+        return list(multi_key.keys_by_dimension.values())
+    return [key]
 
-        segments = partition_key.split("|")
-        fpath = asset_dir / "/".join(segments)
-        return fpath.with_suffix(fpath.suffix + self.extension)
 
-    @overload
-    def _get_partitioned_asset_path(
+def _explicit_path(template: object, key: str | None, operation: str) -> str:
+    if not isinstance(template, str) or not template:
+        msg = "relative_path must be a nonempty string"
+        raise ValueError(msg)
+    literal = template.replace(_PLACEHOLDER, "")
+    if "{" in literal or "}" in literal:
+        msg = "Unsupported relative_path placeholder, only {partition_key} is allowed"
+        raise ValueError(msg)
+    if key is None:
+        if _PLACEHOLDER in template:
+            msg = "Cannot use {partition_key} on an unpartitioned asset"
+            raise ValueError(msg)
+        return template
+    if operation == "write" and _PLACEHOLDER not in template:
+        msg = "Partitioned outputs require {partition_key} in relative_path"
+        raise ValueError(msg)
+    return template.replace(_PLACEHOLDER, key)
+
+
+def _relative_path(
+    context: dg.InputContext | dg.OutputContext,
+    metadata: Mapping[str, object],
+    serializer: FileSerializer[Any, object] | None,
+    key: str | None,
+    operation: str,
+) -> str:
+    parts = _partition_segments(context, key) if key is not None else []
+    for part in parts:
+        _validate_segment(part)
+    if "relative_path" in metadata:
+        location = _explicit_path(metadata["relative_path"], key, operation)
+    else:
+        if serializer is None:
+            msg = "relative_path is required without a serializer"
+            raise ValueError(msg)
+        for part in context.asset_key.path:
+            _validate_segment(part)
+        extension = serializer.default_extension
+        if not extension.startswith(".") or "/" in extension or extension == ".":
+            msg = "Expected a filename extension with a leading dot"
+            raise ValueError(msg)
+        location = "/".join([*context.asset_key.path, *parts]) + extension
+    validate_relative_path(location)
+    return location
+
+
+class FileIOManager(dg.ConfigurableIOManager):
+    """Acquire checked paths or use a serializer to read and replace datasets."""
+
+    file_storage_resource: dg.ResourceDependency[dg.ConfigurableResource]
+    serializer: dg.ResourceDependency[FileSerializer[Any, object] | None]
+
+    def __init__(
         self,
-        context: dg.InputContext | dg.OutputContext,
-        asset_dir: Path,
         *,
-        allow_multiple_partitions: Literal[False],
-    ) -> Path: ...
-
-    @overload
-    def _get_partitioned_asset_path(
-        self,
-        context: dg.InputContext | dg.OutputContext,
-        asset_dir: Path,
-        *,
-        allow_multiple_partitions: Literal[True],
-    ) -> dict[str, Path]: ...
-
-    def _get_partitioned_asset_path(
-        self,
-        context: dg.InputContext | dg.OutputContext,
-        asset_dir: Path,
-        *,
-        allow_multiple_partitions: bool,
-    ) -> Path | dict[str, Path]:
-        """Resolve the file path(s) for a partitioned asset context.
-
-        If the context has a single partition key, returns a single ``Path``.
-        If multiple partition keys are present and ``allow_multiple_partitions`` is
-        ``True``, returns a mapping of partition key to ``Path``.
-
-        Args:
-            context: The Dagster input or output context providing partition key
-                information.
-            asset_dir: The root directory for the asset.
-            allow_multiple_partitions: Whether multiple partition paths may be returned.
-
-        Returns:
-            A single path for single-partition contexts, or a dict mapping partition key
-            to path when multiple partitions are present.
-
-        Raises:
-            ValueError: If multiple partition keys are present and
-                ``allow_multiple_partitions`` is ``False``.
-        """
-        if len(context.asset_partition_keys) == 1:
-            return self._get_single_partition_key_path(
-                context.asset_partition_key, asset_dir
-            )
-
-        if not allow_multiple_partitions:
-            err = (
-                "Multiple partition keys found for asset, but allow_multiple_partitions"
-                "is False."
-                f"Partition keys: {context.asset_partition_keys}"
-            )
-            raise ValueError(err)
-
-        final_path = {}
-        for partition_key in context.asset_partition_keys:
-            final_path[partition_key] = self._get_single_partition_key_path(
-                partition_key, asset_dir
-            )
-        return final_path
-
-    @overload
-    def _get_path(
-        self,
-        context: dg.InputContext | dg.OutputContext,
-        *,
-        allow_multiple_partitions: Literal[False] = False,
-    ) -> Path: ...
-
-    @overload
-    def _get_path(
-        self,
-        context: dg.InputContext | dg.OutputContext,
-        *,
-        allow_multiple_partitions: Literal[True],
-    ) -> dict[str, Path]: ...
-
-    def _get_path(
-        self,
-        context: dg.InputContext | dg.OutputContext,
-        *,
-        allow_multiple_partitions: bool = False,
-    ) -> Path | dict[str, Path]:
-        """Resolve the output file path(s) for a given IO context.
-
-        Combines the root path from ``path_resource`` with the asset key path to
-        form a directory, then delegates to partition-aware helpers as needed.
-
-        Args:
-            context: The Dagster input or output context.
-            allow_multiple_partitions: When ``True``, allows returning a
-                ``dict[str, Path]`` for assets with multiple active partition keys.
-                Defaults to ``False``.
-
-        Returns:
-            A single path for non-partitioned or single-partition assets, or a dict
-            mapping partition key to path when multiple partitions are present.
-        """
-        out_path = Path(self.path_resource.out_path)
-        asset_dir = out_path / "/".join(context.asset_key.path)
-
-        if context.has_asset_partitions:
-            return self._get_partitioned_asset_path(
-                context, asset_dir, allow_multiple_partitions=allow_multiple_partitions
-            )
-
-        return asset_dir.with_suffix(asset_dir.suffix + self.extension)
-
-    @overload
-    def _dispatch_multiple_partitions(
-        self,
-        fpath: Path,
-        func: Callable[[Path], T],
-    ) -> T: ...
-
-    @overload
-    def _dispatch_multiple_partitions(
-        self,
-        fpath: dict[str, Path],
-        func: Callable[[Path], T],
-    ) -> dict[str, T]: ...
-
-    def _dispatch_multiple_partitions(
-        self,
-        fpath: Path | dict[str, Path],
-        func: Callable[[Path], T],
-    ) -> T | dict[str, T]:
-        """Apply a function to a single path or to each path in a partition mapping.
-
-        Args:
-            fpath: Either a single ``Path`` or a dict mapping partition keys to paths.
-            func: A callable that accepts a ``Path`` and returns a value of type ``T``.
-
-        Returns:
-            The result of ``func(fpath)`` when ``fpath`` is a single ``Path``, or a dict
-            mapping partition key to function result when ``fpath`` is a dict.
-
-        Raises:
-            TypeError: If ``fpath`` is neither a ``Path`` nor a ``dict``.
-        """
-        if isinstance(fpath, Path):
-            return func(fpath)
-
-        if isinstance(fpath, dict):
-            return {k: func(v) for k, v in fpath.items()}
-
-        err = f"Unexpected type for file path: {type(fpath)}"
-        raise TypeError(err)
-
-    def handle_output(self, context: dg.OutputContext, obj: DFType) -> None:
-        """Write an object to a file. Must be implemented by subclasses.
-
-        Raises:
-            NotImplementedError: Always, since this is an abstract method.
-        """
-        raise NotImplementedError
+        file_storage_resource: dg.ConfigurableResource,
+        serializer: FileSerializer[Any, object] | None = None,
+    ) -> None:
+        super().__init__(
+            file_storage_resource=file_storage_resource, serializer=serializer
+        )
 
     def load_input(self, context: dg.InputContext) -> object:
-        """Load an asset as a path or deserialize it through the subclass.
+        """Read the upstream asset declaration, independently of AssetIn options."""
+        upstream = context.upstream_output
+        metadata = upstream.definition_metadata if upstream else {}
+        by_partition = context.has_asset_partitions and (
+            context.definition_metadata.get("load_by_partition") is True
+        )
+        storage = self.file_storage_resource
+        serializer = self.serializer
+        template = metadata.get("relative_path")
+        with _file_operation("read", context.asset_key, storage, template):
+            keys = (
+                context.asset_partition_keys
+                if by_partition
+                else [_single_partition(context)]
+            )
+        # Validate the entire selection before accessing any files.
+        locations = {}
+        for key in keys:
+            with _file_operation("read", context.asset_key, storage, template, key):
+                locations[key] = _relative_path(
+                    context, metadata, serializer, key, "read"
+                )
+        if not locations:
+            return {}
+        annotation = context.dagster_type.typing_type
+        as_path = annotation is Path or (
+            by_partition
+            and get_origin(annotation) is dict
+            and get_args(annotation) == (str, Path)
+        )
+        values = {}
+        for key, location in locations.items():
+            with _file_operation("read", context.asset_key, storage, location, key):
+                if not as_path and serializer is None:
+                    msg = "Request a Path or configure a serializer"
+                    raise ValueError(msg)
+                path = acquire_path(storage, location, metadata)
+                values[key] = (
+                    path if as_path or serializer is None else serializer.read(path)
+                )
+        return values if by_partition else next(iter(values.values()))
 
-        A downstream input annotated as ``pathlib.Path`` receives the resolved file
-        path directly. Other input types are delegated to ``_load_from_path``.
-
-        Args:
-            context: The Dagster input context used to resolve the asset path.
-
-        Returns:
-            The resolved path for a ``Path`` input, or the deserialized object returned
-            by the subclass.
-
-        Raises:
-            ValueError: If a single ``Path`` is requested for multiple partitions.
-        """
-        fpath = self._get_path(context, allow_multiple_partitions=True)
-
-        if context.dagster_type.typing_type is Path:
-            if isinstance(fpath, dict):
-                err = "A Path input requires exactly one upstream asset partition."
-                raise ValueError(err)
-            return fpath
-
-        return self._load_from_path(fpath)
-
-    def _load_from_path(self, fpath: _ResolvedFilePath) -> object:
-        """Deserialize an object from one or more resolved file paths.
-
-        Subclasses must implement this hook instead of overriding ``load_input``.
-
-        Args:
-            fpath: A single asset path or a mapping of partition keys to paths.
-
-        Raises:
-            NotImplementedError: Always, since this method must be implemented by
-                subclasses.
-        """
-        raise NotImplementedError
+    def handle_output(self, context: dg.OutputContext, obj: object) -> None:
+        """Report the candidate's details only after storage commits it."""
+        metadata = context.definition_metadata
+        storage = self.file_storage_resource
+        serializer = self.serializer
+        template = metadata.get("relative_path")
+        with _file_operation("write", context.asset_key, storage, template):
+            key = _single_partition(context)
+        with _file_operation("write", context.asset_key, storage, template, key):
+            if serializer is None:
+                msg = f"Configure a serializer for {type(obj).__name__} outputs"
+                raise ValueError(msg)
+            location = _relative_path(context, metadata, serializer, key, "write")
+        with (
+            _file_operation("write", context.asset_key, storage, location, key),
+            stage_file(storage, location) as candidate,
+        ):
+            serializer.write(obj, candidate)
+            details = output_metadata(serializer, obj, candidate, location)
+        context.add_output_metadata(details)

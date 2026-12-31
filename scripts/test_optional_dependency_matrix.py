@@ -16,12 +16,17 @@ MATRIX = (
     ("dagster", ("dagster",)),
     ("dvc", ("dvc",)),
     ("earthengine", ("earthengine",)),
+    ("parquet", ("parquet",)),
     ("postgres", ("postgres",)),
     ("xarray", ("xarray",)),
+    ("azure-parquet", ("azure", "parquet")),
     ("dagster-earthengine", ("dagster", "earthengine")),
     ("dagster-xarray", ("dagster", "xarray")),
     ("earthengine-xarray", ("earthengine", "xarray")),
-    ("all", ("azure", "dagster", "dvc", "earthengine", "postgres", "xarray")),
+    (
+        "all",
+        ("azure", "dagster", "dvc", "earthengine", "parquet", "postgres", "xarray"),
+    ),
 )
 
 
@@ -41,6 +46,33 @@ def _run_combination(uv: str, name: str, extras: tuple[str, ...]) -> bool:
     for extra in extras:
         command.extend(("--extra", extra))
     command.extend(("python", "-m", "pytest", TEST_PATH))
+    if "dagster" in extras:
+        command.extend(("tests/test_local_storage.py", "tests/test_file_managers.py"))
+    if "azure" in extras:
+        command.extend(
+            ("tests/test_azure_storage_component.py", "tests/test_managed_azure.py")
+        )
+    if "earthengine" in extras:
+        command.append("tests/test_earthengine_serializer.py")
+    if "parquet" in extras:
+        command.extend(
+            (
+                "tests/test_parquet_serializer.py",
+                "tests/test_geoparquet_serializer.py",
+                "tests/test_parquet_batches.py",
+                "tests/test_asset_partitions.py",
+            )
+        )
+        if "azure" in extras:
+            command.extend(
+                (
+                    "tests/test_geoparquet_batches.py",
+                    "tests/test_storage_examples.py",
+                    "tests/test_azure_parquet.py",
+                )
+            )
+    if "xarray" in extras:
+        command.append("tests/test_netcdf_serializer.py")
 
     LOGGER.info("Running optional-dependency combination: %s", name)
     result = subprocess.run(  # noqa: S603 - arguments are generated internally.

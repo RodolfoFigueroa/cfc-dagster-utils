@@ -14,9 +14,10 @@ from geopandas.testing import assert_geodataframe_equal
 from shapely import LinearRing, LineString, Point, Polygon, from_wkb, get_srid
 from sqlalchemy.dialects import postgresql
 
+from cfc_dagster_utils.frames import FrameBatches
 from cfc_dagster_utils.managers import _postgres, postgres
 from cfc_dagster_utils.managers._postgres import converted_rows, frame_columns
-from cfc_dagster_utils.managers.postgres import FrameBatches, PostgresIOManager
+from cfc_dagster_utils.managers.postgres import PostgresIOManager
 from cfc_dagster_utils.resources import PostgresResource
 
 TEST_PASSWORD = uuid4().hex

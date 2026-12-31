@@ -7,8 +7,13 @@ dependencies = ["geopandas>=1", "pandas>=2", "sqlalchemy>=2"]
 
 [project.optional-dependencies]
 dagster = ["dagster>=1"]
+parquet = ["dagster>=1.13.17", "pyarrow>=26.0.1"]
 earthengine = ["dagster>=1", "earthengine-api>=1"]
-xarray = ["dagster>=1", "xarray>=2026.4.0"]
+xarray = [
+    "dagster>=1",
+    "netcdf4>=1.7.6",
+    "xarray>=2026.4.0",
+]
 dvc = ["dagster>=1.12", "dvc>=3", "pyyaml>=6"]
 postgres = [
     "dagster>=1.13",

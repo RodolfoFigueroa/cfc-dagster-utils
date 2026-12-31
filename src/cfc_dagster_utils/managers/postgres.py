@@ -10,6 +10,7 @@ import pandas as pd
 import sqlalchemy
 
 from cfc_dagster_utils._optional import raise_optional_dependency_error
+from cfc_dagster_utils.frames import FrameBatches as _FrameBatches
 from cfc_dagster_utils.managers._postgres import (
     Column,
     bulk_rows,
@@ -37,13 +38,6 @@ except ModuleNotFoundError as error:
         dependency_name="dagster",
         extra="postgres",
     )
-
-
-@dataclass(frozen=True)
-class FrameBatches:
-    """One output whose factory opens a fresh, closeable iterator of frames."""
-
-    open_batches: Callable[[], Iterator[pd.DataFrame]]
 
 
 _T = TypeVar("_T")
@@ -79,44 +73,6 @@ class _LoadContext(Generic[_T]):
             primary.add_note(
                 f"Cleanup of {self.name} also failed ({type(error).__name__})"
             )
-
-
-@error_note("Opening producer")
-def _open_batches(
-    output: pd.DataFrame | FrameBatches, cleanup: ExitStack
-) -> Iterator[pd.DataFrame]:
-    if isinstance(output, pd.DataFrame):
-        return iter((output,))
-    if not callable(output.open_batches):
-        msg = "FrameBatches requires a callable factory"
-        raise TypeError(msg)
-    frames = output.open_batches()
-    close = getattr(frames, "close", None)
-    if callable(close):
-        cleanup.callback(close)
-    if not isinstance(frames, Iterator) or iter(frames) is not frames:
-        msg = "FrameBatches factory must return an iterator"
-        raise TypeError(msg)
-    if not callable(close):
-        msg = "FrameBatches iterator requires a callable close()"
-        raise TypeError(msg)
-    return frames
-
-
-def _next_frame(frames: Iterator[pd.DataFrame], completed: int) -> pd.DataFrame | None:
-    try:
-        frame = next(frames)
-    except StopIteration:
-        return None
-    except BaseException as error:
-        error.add_note(f"Reading producer after {completed} completed batches")
-        raise
-    if not isinstance(frame, pd.DataFrame):
-        msg = "FrameBatches must yield DataFrame objects"
-        error = TypeError(msg)
-        error.add_note(f"Validating batch {completed + 1}")
-        raise error
-    return frame
 
 
 def _geometry_column(frame: pd.DataFrame) -> str | None:
@@ -169,14 +125,14 @@ class PostgresIOManager(dg.ConfigurableIOManager):
     def handle_output(
         self,
         context: dg.OutputContext,
-        obj: pd.DataFrame | FrameBatches,
+        obj: pd.DataFrame | _FrameBatches,
     ) -> None:
         """Create and populate a new table, failing if the destination exists."""
         with error_note("Validating PostgreSQL destination"):
             schema, table = self._destination(context.definition_metadata)
         relation = f"{schema}.{table}"
         with error_note(f"PostgreSQL destination {relation}"):
-            if not isinstance(obj, (pd.DataFrame, FrameBatches)):
+            if not isinstance(obj, (pd.DataFrame, _FrameBatches)):
                 msg = f"Unsupported PostgreSQL output type: {type(obj).__name__}"
                 error = TypeError(msg)
                 error.add_note("Validating output")
@@ -194,15 +150,17 @@ class PostgresIOManager(dg.ConfigurableIOManager):
             context.add_output_metadata(metadata)
 
     def _write_table(
-        self, schema: str, table: str, output: pd.DataFrame | FrameBatches
+        self, schema: str, table: str, output: pd.DataFrame | _FrameBatches
     ) -> tuple[int, str | None]:
         with _LoadContext(ExitStack, "producer") as producer:
-            frames = _open_batches(output, producer)
-            frame = _next_frame(frames, 0)
+            with error_note("Opening producer"):
+                frames = (
+                    producer.enter_context(output.open())
+                    if isinstance(output, _FrameBatches)
+                    else iter((output,))
+                )
+            frame = next(frames)
             with error_note("Inferring schema from batch 1"):
-                if frame is None:
-                    msg = "Empty stream. Yield a typed zero-row frame to infer columns."
-                    raise ValueError(msg)
                 geometry_column = _geometry_column(frame)
                 columns = frame_columns(frame)
             row_count = 0
@@ -216,7 +174,7 @@ class PostgresIOManager(dg.ConfigurableIOManager):
                     with error_note(f"Processing batch {number}"):
                         row_count += self._write_batch(copy, frame, columns)
                     del frame
-                    frame = _next_frame(frames, number)
+                    frame = next(frames, None)
                     if frame is None:
                         break
                     number += 1
